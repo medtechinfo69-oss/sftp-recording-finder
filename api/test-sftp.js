@@ -5,19 +5,22 @@ const { parseRecordingFilename } = require('../src/recordingParser');
 
 // Target a few directories likely to contain recording files (from earlier probes).
 const TARGET_DIRS = [
-  'MANUAL/2026/10/05',
-  'MANUAL/2026/10/16',
-  'MANUAL/2026/10/27',
-  'MANUAL/2026/11/16',
-  'MANUAL/2026/11/27',
-  'MANUAL/2026/11/20',
-  'MANUAL/2026/08/27',
-  'FQ_MUTUELLE_MANDATAIRE',
-  'ANCIENNE_BASE',
-  'FQ_MUTUELLE',
-  'FQ_MUTUELLE_SANTE_123',
-  'LEADS_FROIDS_EXPERTS_CGN__ALLEMAGNE',
-  'optin',
+  'MANUAL/2026/10/05/1022',
+  'MANUAL/2026/10/05/1035',
+  'MANUAL/2026/10/16/1021',
+  'MANUAL/2026/10/27/1008',
+  'MANUAL/2026/11/16/1042',
+  'MANUAL/2026/11/27/1021',
+  'MANUAL/2026/11/20/1021',
+  'MANUAL/2026/08/27/1019',
+  'MANUAL/2026/08/27/1033',
+  'MANUAL/2026/08/27/1032',
+  'FQ_MUTUELLE_MANDATAIRE/2026',
+  'ANCIENNE_BASE/2026',
+  'FQ_MUTUELLE/2026',
+  'FQ_MUTUELLE_SANTE_123/2026',
+  'LEADS_FROIDS_EXPERTS_CGN__ALLEMAGNE/2026',
+  'optin/2026',
 ];
 
 module.exports = async (req, res) => {

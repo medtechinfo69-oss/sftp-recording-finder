@@ -700,22 +700,31 @@
         const percent = Math.round(((batchStart + batch.length) / files.length) * 100);
         showStatus(t('preparingZip'), percent);
 
-        const form = document.createElement('form');
-        form.method = 'POST';
-        form.action = '/api/download-zip';
-        form.target = '_blank';
-        form.enctype = 'application/x-www-form-urlencoded';
+        const res = await fetch('/api/download-zip', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filenames: batch }),
+        });
 
-        const csrfField = document.createElement('input');
-        csrfField.type = 'hidden';
-        csrfField.name = 'filenames';
-        csrfField.value = JSON.stringify(batch);
-        form.appendChild(csrfField);
-        document.body.appendChild(form);
-        form.submit();
-        form.remove();
+        if (!res.ok) {
+          let msg = t('zipError');
+          try {
+            const data = await res.json();
+            if (data && data.error) msg = data.error;
+          } catch (_) {}
+          throw new Error(msg);
+        }
 
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `recordings-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
       }
     } catch (err) {
       console.error(err);

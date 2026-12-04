@@ -1,10 +1,73 @@
-// Temporary diagnostic: walks the SFTP tree counting dirs/files with progress,
-// bounded by a race so it always returns within the fetch tool's window.
+// Temporary diagnostic: resumable recursive SFTP tree walk.
+// Progress is kept in module-level state so successive requests continue the walk.
 // phase=probe  -> top-level listing per root (fast)
-// phase=count  -> recursive count with progress, race at ?timeout= (default 14)
+// phase=count  -> resume/continue the walk for ?timeout= (default 14) seconds, then report stats
 const { openConnection } = require('../src/sftpService');
 const config = require('../src/config');
 const path = require('path');
+
+// Module-level walk state (persists across warm invocations of this function)
+let walkState = null;
+
+function newWalkState(roots) {
+  return {
+    roots,
+    visited: new Set(),
+    dirs: 0,
+    files: 0,
+    listErrors: 0,
+    errorDirs: [],
+    done: false,
+    deadline: 0,
+    conn: null,
+  };
+}
+
+async function continueWalk(state, timeoutMs) {
+  state.deadline = Date.now() + timeoutMs;
+  const walk = async (dir, depth) => {
+    if (state.done) return;
+    if (depth > 8) return;
+    const normalizedDir = path.posix.normalize(dir || '.');
+    if (state.visited.has(normalizedDir)) return;
+    state.visited.add(normalizedDir);
+    state.dirs++;
+    if (Date.now() > state.deadline) { state.done = true; return; }
+    let entries = [];
+    try {
+      entries = await state.conn.list(normalizedDir);
+    } catch (e) {
+      state.listErrors++;
+      if (state.errorDirs.length < 10) state.errorDirs.push({ dir: normalizedDir, error: e.message });
+      return;
+    }
+    const subdirs = [];
+    for (const entry of entries) {
+      if (!entry || !entry.name) continue;
+      const remotePath = path.posix.join(normalizedDir, entry.name);
+      if (entry.type === 'd') subdirs.push(remotePath);
+      else if (entry.type === '-') state.files++;
+    }
+    for (let i = 0; i < subdirs.length && !state.done; i += 4) {
+      await Promise.all(subdirs.slice(i, i + 4).map((d) => walk(d, depth + 1)));
+    }
+  };
+
+  try {
+    await Promise.race([
+      (async () => {
+        for (const root of state.roots) {
+          if (state.done) break;
+          await walk(root, 0);
+        }
+        if (!state.done) state.done = true;
+      })(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('walk timed out')), timeoutMs)),
+    ]);
+  } catch (e) {
+    // timed out; keep state for next request
+  }
+}
 
 module.exports = async (req, res) => {
   const started = Date.now();
@@ -17,9 +80,9 @@ module.exports = async (req, res) => {
     : [config.sftp.remoteDir];
 
   try {
-    const conn = await openConnection();
-    out.roots = [];
     if (phase === 'probe') {
+      const conn = await openConnection();
+      out.roots = [];
       try {
         for (const root of roots) {
           const t0 = Date.now();
@@ -36,53 +99,23 @@ module.exports = async (req, res) => {
         await conn.close().catch(() => {});
       }
     } else {
-      // Recursive count, mirroring listFilesRecursively, with progress counters
-      const stats = { dirs: 0, files: 0, listErrors: 0, errorDirs: [] };
-      const visited = new Set();
-      const deadline = Date.now() + timeoutMs;
-      let timedOut = false;
-
-      const walk = async (dir, depth) => {
-        if (timedOut) return;
-        if (depth > 8) return;
-        const normalizedDir = path.posix.normalize(dir || '.');
-        if (visited.has(normalizedDir)) return;
-        visited.add(normalizedDir);
-        stats.dirs++;
-        if (Date.now() > deadline) { timedOut = true; return; }
-        let entries = [];
-        try {
-          entries = await conn.list(normalizedDir);
-        } catch (e) {
-          stats.listErrors++;
-          if (stats.errorDirs.length < 10) stats.errorDirs.push({ dir: normalizedDir, error: e.message });
-          return;
-        }
-        const subdirs = [];
-        for (const entry of entries) {
-          if (!entry || !entry.name) continue;
-          const remotePath = path.posix.join(normalizedDir, entry.name);
-          if (entry.type === 'd') subdirs.push(remotePath);
-          else if (entry.type === '-') stats.files++;
-        }
-        for (let i = 0; i < subdirs.length && !timedOut; i += 4) {
-          await Promise.all(subdirs.slice(i, i + 4).map((d) => walk(d, depth + 1)));
-        }
-      };
-
-      try {
-        await Promise.race([
-          (async () => {
-            for (const root of roots) await walk(root, 0);
-          })(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('walk timed out')), timeoutMs)),
-        ]);
-      } catch (e) {
-        out.timedOut = true;
+      if (!walkState) {
+        walkState = newWalkState(roots);
+        walkState.conn = await openConnection();
       }
-      out.stats = stats;
-      out.timedOut = out.timedOut || timedOut;
-      await conn.close().catch(() => {});
+      const wasDone = walkState.done;
+      await continueWalk(walkState, timeoutMs);
+      out.stats = {
+        dirs: walkState.dirs,
+        files: walkState.files,
+        listErrors: walkState.listErrors,
+        errorDirs: walkState.errorDirs,
+      };
+      out.done = walkState.done;
+      if (walkState.done && walkState.conn) {
+        await walkState.conn.close().catch(() => {});
+        walkState.conn = null;
+      }
     }
   } catch (err) {
     out.ok = false;

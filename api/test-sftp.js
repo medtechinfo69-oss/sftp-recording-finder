@@ -1,14 +1,16 @@
-// Temporary diagnostic: runs the app's full recording index build from Vercel.
+// Temporary diagnostic: probes SFTP roots and optionally runs the full index build.
 // Always returns HTTP 200 so fetch tools can read the body.
+// phase=probe  -> per-root top-level listing timing/counts only (fast)
+// phase=build  -> also run listRecordings() with a ?timeout= race
 const { listRecordings, openConnection } = require('../src/sftpService');
 const config = require('../src/config');
 
 module.exports = async (req, res) => {
   const started = Date.now();
-  const timeoutMs = parseInt(req.query.timeout || '120', 10) * 1000;
-  const out = { ok: true, ms: 0 };
+  const phase = req.query.phase || 'probe';
+  const timeoutMs = parseInt(req.query.timeout || '60', 10) * 1000;
+  const out = { ok: true, phase, ms: 0 };
   try {
-    // Probe: time a top-level listing of each configured root
     const conn = await openConnection();
     const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
       ? config.sftp.remoteDirs
@@ -37,18 +39,19 @@ module.exports = async (req, res) => {
       await conn.close().catch(() => {});
     }
 
-    // Full index build race
-    try {
-      const recordings = await Promise.race([
-        listRecordings(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error(`index build timed out after ${timeoutMs / 1000}s`)), timeoutMs)),
-      ]);
-      out.ok = true;
-      out.count = recordings.length;
-      out.sample = recordings.slice(0, 3).map((r) => r.filename);
-    } catch (err) {
-      out.ok = false;
-      out.error = err.message;
+    if (phase === 'build') {
+      try {
+        const recordings = await Promise.race([
+          listRecordings(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error(`index build timed out after ${timeoutMs / 1000}s`)), timeoutMs)),
+        ]);
+        out.ok = true;
+        out.count = recordings.length;
+        out.sample = recordings.slice(0, 3).map((r) => r.filename);
+      } catch (err) {
+        out.ok = false;
+        out.error = err.message;
+      }
     }
   } catch (err) {
     out.ok = false;

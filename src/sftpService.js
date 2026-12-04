@@ -107,13 +107,34 @@ async function openConnection() {
   return createSftpConnection();
 }
 
+async function listWithTimeout(conn, dir, ms = 20000) {
+  let timer;
+  try {
+    return await Promise.race([
+      conn.list(dir),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`list timed out after ${ms}ms: ${dir}`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function listFilesRecursively(conn, dir, recordings, visited = new Set(), depth = 0) {
   if (depth > 8) return;
   const normalizedDir = path.posix.normalize(dir || '.');
   if (visited.has(normalizedDir)) return;
   visited.add(normalizedDir);
 
-  const entries = await conn.list(normalizedDir);
+  let entries;
+  try {
+    entries = await listWithTimeout(conn, normalizedDir);
+  } catch (err) {
+    // A single unreadable/stalled directory must not break the whole index build.
+    console.warn(`[sftp] skipping unreadable directory ${normalizedDir}: ${err.message}`);
+    return;
+  }
   const directories = [];
   for (const entry of entries) {
     if (!entry || !entry.name) continue;
@@ -132,8 +153,8 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
     }
   }
 
-  for (let i = 0; i < directories.length; i += 4) {
-    await Promise.all(directories.slice(i, i + 4).map((directory) =>
+  for (let i = 0; i < directories.length; i += 8) {
+    await Promise.all(directories.slice(i, i + 8).map((directory) =>
       listFilesRecursively(conn, directory, recordings, visited, depth + 1)
     ));
   }
@@ -150,9 +171,8 @@ async function buildRecordingIndex() {
       const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
         ? config.sftp.remoteDirs
         : [config.sftp.remoteDir];
-      for (const root of roots) {
-        await listFilesRecursively(conn, root, recordings);
-      }
+      // Walk all roots in parallel; the shared `visited` set prevents duplicate work.
+      await Promise.all(roots.map((root) => listFilesRecursively(conn, root, recordings)));
 
       const unique = new Map();
       const byFilename = new Map();

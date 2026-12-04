@@ -107,7 +107,7 @@ async function openConnection() {
   return createSftpConnection();
 }
 
-async function listWithTimeout(conn, dir, ms = 20000) {
+async function listWithTimeout(conn, dir, ms = 6000) {
   let timer;
   try {
     return await Promise.race([
@@ -121,6 +121,18 @@ async function listWithTimeout(conn, dir, ms = 20000) {
   }
 }
 
+async function listDirWithRetry(conn, dir, attempts = 2) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await listWithTimeout(conn, dir);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 async function listFilesRecursively(conn, dir, recordings, visited = new Set(), depth = 0) {
   if (depth > 8) return;
   const normalizedDir = path.posix.normalize(dir || '.');
@@ -129,7 +141,7 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
 
   let entries;
   try {
-    entries = await listWithTimeout(conn, normalizedDir);
+    entries = await listDirWithRetry(conn, normalizedDir);
   } catch (err) {
     // A single unreadable/stalled directory must not break the whole index build.
     console.warn(`[sftp] skipping unreadable directory ${normalizedDir}: ${err.message}`);

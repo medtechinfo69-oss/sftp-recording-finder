@@ -37,7 +37,7 @@ module.exports = async (req, res) => {
       }
     } else {
       // Recursive count, mirroring listFilesRecursively, with progress counters
-      const stats = { dirs: 0, files: 0, listErrors: 0 };
+      const stats = { dirs: 0, files: 0, listErrors: 0, errorDirs: [] };
       const visited = new Set();
       const deadline = Date.now() + timeoutMs;
       let timedOut = false;
@@ -55,6 +55,7 @@ module.exports = async (req, res) => {
           entries = await conn.list(normalizedDir);
         } catch (e) {
           stats.listErrors++;
+          if (stats.errorDirs.length < 10) stats.errorDirs.push({ dir: normalizedDir, error: e.message });
           return;
         }
         const subdirs = [];

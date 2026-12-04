@@ -1,60 +1,71 @@
 // TEMPORARY diagnostic endpoint - remove before production deployment.
 const express = require('express');
-const { listRecordings, searchRecordingMatches, getSkippedFileNames } = require('../src/sftpService');
-const { normalizePhoneQuery } = require('../src/recordingParser');
+const config = require('../src/config');
+const { openConnection } = require('../src/sftpService');
+const { parseRecordingFilename, normalizePhoneQuery } = require('../src/recordingParser');
 
 const router = express.Router();
 
 router.get('/test-sftp', async (req, res) => {
   try {
-    const phoneRaw = String(req.query.phone || '').trim();
-    const agent = String(req.query.agent || '').trim();
-    const start = Date.now();
+    const root = String(req.query.root || '').trim();
+    const dir = String(req.query.dir || '').trim();
+    const phone = String(req.query.phone || '').trim();
 
-    const index = await listRecordings();
-    const elapsed = Date.now() - start;
+    const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
+      ? config.sftp.remoteDirs
+      : [config.sftp.remoteDir];
 
-    // Per-root counts.
-    const byRoot = {};
-    for (const r of index) {
-      const key = r.root || 'unknown';
-      byRoot[key] = (byRoot[key] || 0) + 1;
-    }
+    const targetRoot = root || roots[0];
+    const targetDir = dir || targetRoot;
 
-    let sample = [];
+    const conn = await openConnection();
     try {
-      sample = index.slice(0, 5).map((r) => r.filename);
-    } catch (_) {}
-
-    let matchInfo = null;
-    if (phoneRaw) {
-      const norm = normalizePhoneQuery(phoneRaw);
-      const matched = await searchRecordingMatches(norm, agent);
-      matchInfo = {
-        phoneRaw,
-        phoneNorm: norm,
-        agent,
-        matchedCount: matched.length,
-        sampleMatches: matched.slice(0, 5).map((m) => ({
-          filename: m.filename,
-          root: m.root,
-          field1: m.field1,
-          phone: m.phone,
-        })),
-      };
+      const entries = await conn.list(targetDir);
+      const dirs = [];
+      const files = [];
+      let skipped = 0;
+      for (const entry of entries) {
+        if (!entry || !entry.name) continue;
+        if (entry.type === 'd') {
+          dirs.push(entry.name);
+        } else if (entry.type === '-') {
+          const parsed = parseRecordingFilename(entry.name);
+          if (parsed) {
+            files.push({ name: entry.name, parsed: true });
+          } else {
+            skipped++;
+            files.push({ name: entry.name, parsed: false });
+          }
+        }
+      }
+      let phoneMatches = [];
+      if (phone) {
+        const norm = normalizePhoneQuery(phone);
+        for (const f of files) {
+          // Try to find the phone substring in the filename itself.
+          if (f.name.replace(/\D/g, '').includes(norm.replace(/\D/g, '')) || f.name.includes(phone)) {
+            phoneMatches.push(f.name);
+          }
+        }
+      }
+      res.json({
+        ok: true,
+        root: targetRoot,
+        dir: targetDir,
+        totalEntries: entries.length,
+        dirCount: dirs.length,
+        fileCount: files.length,
+        skippedCount: skipped,
+        sampleDirs: dirs.slice(0, 20),
+        sampleFiles: files.slice(0, 30),
+        skippedSamples: files.filter((f) => !f.parsed).slice(0, 30),
+        phone,
+        phoneMatches,
+      });
+    } finally {
+      await conn.close().catch(() => {});
     }
-
-    // Expose skipped (unparseable) filenames so we can see the real format.
-    res.json({
-      ok: true,
-      ms: elapsed,
-      count: index.length,
-      byRoot,
-      sample,
-      matchInfo,
-      skippedCount: getSkippedFileNames().length,
-      skippedSamples: getSkippedFileNames().slice(0, 30),
-    });
   } catch (err) {
     res.json({ ok: false, error: String((err && err.message) || err) });
   }

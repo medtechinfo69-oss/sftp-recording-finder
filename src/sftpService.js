@@ -177,15 +177,25 @@ async function buildRecordingIndex() {
   if (recordingIndexPromise) return recordingIndexPromise;
 
   recordingIndexPromise = (async () => {
-    const conn = await openConnection();
-    try {
-      const recordings = [];
-      const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
-        ? config.sftp.remoteDirs
-        : [config.sftp.remoteDir];
-      for (const root of roots) {
+    const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
+      ? config.sftp.remoteDirs
+      : [config.sftp.remoteDir];
+
+    // Open one SFTP connection per root and walk all roots in parallel.
+    // Each connection keeps its own 4-way in-root parallelism, which the SFTP
+    // client's single channel can handle safely. This is ~Nx faster than walking
+    // all roots sequentially on one connection.
+    const perRoot = await Promise.all(roots.map(async (root) => {
+      const conn = await openConnection();
+      try {
+        const recordings = [];
         await listFilesRecursively(conn, root, recordings);
+        return recordings;
+      } finally {
+        await conn.close().catch(() => {});
       }
+    }));
+    const recordings = perRoot.flat();
 
       const unique = new Map();
       const byFilename = new Map();
@@ -219,10 +229,7 @@ async function buildRecordingIndex() {
       recordingSearchIndex = { byFilename, byPhoneGram, byAgent };
       recordingIndexExpiresAt = Date.now() + RECORDING_INDEX_TTL_MS;
       return recordingIndexCache;
-    } finally {
-      await conn.close();
-    }
-  })();
+    })();
 
   try {
     return await recordingIndexPromise;

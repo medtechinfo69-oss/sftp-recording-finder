@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SFTP Recording Finder</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5z"/>
+            <path d="M8 9.5h8M8 12h5"/>
+            <circle cx="16.5" cy="15.5" r="2"/>
+            <path d="m18 17 1.5 1.5"/>
+          </svg>
+        </div>
+        <div>
+          <h1 id="appTitle">SFTP Recording Finder</h1>
+          <p class="brand-sub" id="appSubtitle">Recherche et téléchargement d'enregistrements</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn active" data-lang="fr" id="langFr">FR</button>
+          <button class="lang-btn" data-lang="en" id="langEn">EN</button>
+        </div>
+        <div id="userBadge" class="user-badge hidden">
+          <span id="userBadgeName"></span>
+          <button id="logoutBtn" class="btn btn-ghost btn-sm"></button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- Login view -->
+      <section id="loginView" class="card login-card hidden">
+        <h2 id="loginTitle">Connexion</h2>
+        <p class="muted" id="loginDesc">Accédez à vos enregistrements SFTP en toute sécurité.</p>
+        <form id="loginForm" class="form-stack" novalidate>
+          <label class="field">
+            <span id="labelUsername">Nom d'utilisateur</span>
+            <input id="username" name="username" type="text" autocomplete="username" required maxlength="128">
+          </label>
+          <label class="field">
+            <span id="labelPassword">Mot de passe</span>
+            <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+          </label>
+          <div id="loginError" class="alert alert-error hidden" role="alert"></div>
+          <button type="submit" class="btn btn-primary" id="loginBtn">Se connecter</button>
+        </form>
+      </section>
+
+      <!-- App view -->
+      <section id="appView" class="hidden">
+        <div class="card search-card">
+          <div class="card-header">
+            <div>
+              <h2 id="searchTitle">Rechercher des enregistrements</h2>
+              <p class="muted" id="searchDesc">Recherche par numéro de téléphone (correspondance partielle). Les fichiers ne sont jamais téléchargés pour la recherche.</p>
+            </div>
+          </div>
+          <form id="searchForm" class="search-grid" novalidate>
+            <label class="field field-wide">
+              <span id="labelPhone">Numéro de téléphone</span>
+              <input id="phoneInput" name="phone" type="text" inputmode="tel" placeholder="Ex : 618347195, 06 18 34 71 95, +33618347195" maxlength="64" autocomplete="off">
+            </label>
+            <label class="field">
+              <span id="labelDateMode">Filtre date</span>
+              <select id="dateMode">
+                <option value="range">Plage (du / au)</option>
+                <option value="single">Date unique</option>
+              </select>
+            </label>
+            <label class="field" id="dateFromField">
+              <span id="labelDateFrom">Date de début</span>
+              <input id="dateFrom" name="dateFrom" type="date">
+            </label>
+            <label class="field hidden" id="singleDateField">
+              <span id="labelSingleDate">Date</span>
+              <input id="singleDate" name="singleDate" type="date">
+            </label>
+            <label class="field" id="dateToField">
+              <span id="labelDateTo">Date de fin</span>
+              <input id="dateTo" name="dateTo" type="date">
+            </label>
+            <div class="field search-actions">
+              <span class="label-placeholder">&nbsp;</span>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="searchBtn">Rechercher</button>
+                <button type="button" class="btn btn-ghost" id="resetBtn">Réinitialiser</button>
+              </div>
+            </div>
+          </form>
+
+          <div class="import-section">
+            <div class="import-header">
+              <div>
+                <h3 id="importTitle">Importer un fichier XLSX</h3>
+                <p class="muted" id="importDesc">Deux colonnes : <strong>Phone Number</strong> et <strong>Agent Code</strong>. L'application cherche les enregistrements correspondant aux deux.</p>
+              </div>
+            </div>
+            <div class="import-row">
+              <label class="field import-file-field">
+                <span id="labelXlsxFile">Fichier .xlsx</span>
+                <input id="xlsxFile" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+              </label>
+              <div class="field import-action-field">
+                <span class="label-placeholder">&nbsp;</span>
+                <button type="button" class="btn btn-primary" id="importBtn">Importer le fichier</button>
+              </div>
+            </div>
+            <div id="importMeta" class="muted import-meta hidden"></div>
+          </div>
+        </div>
+
+        <div class="card results-card">
+          <div class="results-toolbar">
+            <div class="results-toolbar-left">
+              <h2 id="resultsTitle">Résultats</h2>
+              <span id="resultsMeta" class="muted"></span>
+            </div>
+            <div class="results-toolbar-right">
+              <span id="selectionCounter" class="selection-counter">0 sélectionné(s)</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="selectAllBtn">Tout sélectionner</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="deselectAllBtn">Tout désélectionner</button>
+              <button type="button" class="btn btn-primary btn-sm" id="downloadSelectedBtn" disabled>Télécharger la sélection</button>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="exportMissingBtn">Exporter les numéros non trouvés</button>
+            </div>
+          </div>
+
+          <div id="statusBar" class="status-bar hidden"><span id="statusText"></span><div class="progress-track"><div id="statusProgress" class="progress-fill"></div></div></div>
+          <div id="errorBar" class="alert alert-error hidden" role="alert"></div>
+
+          <div class="table-wrap">
+            <table class="results-table">
+              <thead>
+                <tr>
+                  <th class="col-check"><input type="checkbox" id="selectAllCheckbox" aria-label="Tout sélectionner"></th>
+                  <th class="sortable" data-sort="timestamp" id="thDate">Date <span class="sort-indicator"></span></th>
+                  <th id="thTime">Heure</th>
+                  <th class="sortable" data-sort="phone" id="thPhone">Numéro <span class="sort-indicator"></span></th>
+                  <th class="sortable" data-sort="callId" id="thCallId">ID appel <span class="sort-indicator"></span></th>
+                  <th class="sortable" data-sort="field1" id="thField1">Code agent <span class="sort-indicator"></span></th>
+                  <th class="sortable" data-sort="size" id="thSize">Taille <span class="sort-indicator"></span></th>
+                  <th class="sortable" data-sort="filename" id="thFilename">Nom de fichier <span class="sort-indicator"></span></th>
+                  <th id="thPreview">Aperçu</th>
+                  <th id="thAction">Action</th>
+                </tr>
+              </thead>
+              <tbody id="resultsBody">
+              </tbody>
+            </table>
+          </div>
+
+          <div id="emptyState" class="empty-state hidden">
+            <p id="emptyStateText">Aucun résultat. Lancez une recherche par numéro de téléphone.</p>
+          </div>
+
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span id="footerText">Les identifiants SFTP restent côté serveur. Les téléchargements sont journalisés.</span>
+    </footer>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

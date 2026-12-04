@@ -107,13 +107,47 @@ async function openConnection() {
   return createSftpConnection();
 }
 
+async function listWithTimeout(conn, dir, ms = 4000) {
+  let timer;
+  try {
+    return await Promise.race([
+      conn.list(dir),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`list timed out after ${ms}ms: ${dir}`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function listDirWithRetry(conn, dir, attempts = 1) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await listWithTimeout(conn, dir);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 async function listFilesRecursively(conn, dir, recordings, visited = new Set(), depth = 0) {
   if (depth > 8) return;
   const normalizedDir = path.posix.normalize(dir || '.');
   if (visited.has(normalizedDir)) return;
   visited.add(normalizedDir);
 
-  const entries = await conn.list(normalizedDir);
+  let entries;
+  try {
+    entries = await listDirWithRetry(conn, normalizedDir);
+  } catch (err) {
+    // A single unreadable/stalled directory must not break the whole index build.
+    console.warn(`[sftp] skipping unreadable directory ${normalizedDir}: ${err.message}`);
+    return;
+  }
+  let skippedFiles = 0;
   const directories = [];
   for (const entry of entries) {
     if (!entry || !entry.name) continue;
@@ -122,7 +156,10 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
       directories.push(remotePath);
     } else if (entry.type === '-') {
       const parsed = parseRecordingFilename(entry.name);
-      if (!parsed) continue;
+      if (!parsed) {
+        skippedFiles++;
+        continue;
+      }
       recordings.push({
         ...parsed,
         remotePath,
@@ -134,9 +171,10 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
 
   for (let i = 0; i < directories.length; i += 4) {
     await Promise.all(directories.slice(i, i + 4).map((directory) =>
-      listFilesRecursively(conn, directory, recordings, visited, depth + 1)
+      listFilesRecursively(conn, directory, recordings, visited, depth + 1).then((n) => { skippedFiles += n; })
     ));
   }
+  return skippedFiles;
 }
 
 async function buildRecordingIndex() {
@@ -144,15 +182,28 @@ async function buildRecordingIndex() {
   if (recordingIndexPromise) return recordingIndexPromise;
 
   recordingIndexPromise = (async () => {
-    const conn = await openConnection();
-    try {
-      const recordings = [];
-      const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
-        ? config.sftp.remoteDirs
-        : [config.sftp.remoteDir];
-      for (const root of roots) {
-        await listFilesRecursively(conn, root, recordings);
+    const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
+      ? config.sftp.remoteDirs
+      : [config.sftp.remoteDir];
+
+    // Open one SFTP connection per root and walk all roots in parallel.
+    // Each connection keeps its own 4-way in-root parallelism, which the SFTP
+    // client's single channel can handle safely. This is ~Nx faster than walking
+    // all roots sequentially on one connection.
+    const perRoot = await Promise.all(roots.map(async (root) => {
+      const conn = await openConnection();
+      try {
+        const recordings = [];
+        const skipped = await listFilesRecursively(conn, root, recordings);
+        return { recordings, skipped };
+      } finally {
+        await conn.close().catch(() => {});
       }
+    }));
+    const recordings = perRoot.flatMap((r) => r.recordings);
+    let totalSkipped = 0;
+    for (const r of perRoot) totalSkipped += r.skipped;
+    console.log(`[sftp] index build: ${recordings.length} recordings indexed, ${totalSkipped} files skipped (unparseable)`);
 
       const unique = new Map();
       const byFilename = new Map();
@@ -186,10 +237,7 @@ async function buildRecordingIndex() {
       recordingSearchIndex = { byFilename, byPhoneGram, byAgent };
       recordingIndexExpiresAt = Date.now() + RECORDING_INDEX_TTL_MS;
       return recordingIndexCache;
-    } finally {
-      await conn.close();
-    }
-  })();
+    })();
 
   try {
     return await recordingIndexPromise;
@@ -224,10 +272,20 @@ async function searchRecordingIndex(phoneQuery = '', dateFrom = '', dateTo = '')
 async function searchRecordingMatches(phoneQuery, agentCode) {
   await buildRecordingIndex();
   const agent = String(agentCode || '').trim();
-  const candidates = agent ? (recordingSearchIndex.byAgent.get(agent) || []) : recordingIndexCache;
   const query = String(phoneQuery || '').trim();
-  if (!query) return candidates;
-  return candidates.filter((recording) => recording.phoneNormalized.includes(query));
+  if (!query) {
+    return agent ? (recordingSearchIndex.byAgent.get(agent) || []) : recordingIndexCache;
+  }
+
+  // First try matching phone + agent code together.
+  const agentCandidates = agent ? (recordingSearchIndex.byAgent.get(agent) || []) : [];
+  const agentMatches = agentCandidates.filter((recording) => recording.phoneNormalized.includes(query));
+  if (agentMatches.length > 0) return agentMatches;
+
+  // Fallback: the agent code in the XLSX may not match the agent code embedded
+  // in the filename. Force a phone-only search across ALL recordings (all roots)
+  // so a number is never missed just because the agent code differs.
+  return recordingIndexCache.filter((recording) => recording.phoneNormalized.includes(query));
 }
 
 async function findRecordingPath(conn, filename) {

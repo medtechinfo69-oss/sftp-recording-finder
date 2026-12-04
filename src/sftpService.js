@@ -165,8 +165,8 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
     }
   }
 
-  for (let i = 0; i < directories.length; i += 16) {
-    await Promise.all(directories.slice(i, i + 16).map((directory) =>
+  for (let i = 0; i < directories.length; i += 4) {
+    await Promise.all(directories.slice(i, i + 4).map((directory) =>
       listFilesRecursively(conn, directory, recordings, visited, depth + 1)
     ));
   }
@@ -183,8 +183,9 @@ async function buildRecordingIndex() {
       const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
         ? config.sftp.remoteDirs
         : [config.sftp.remoteDir];
-      // Walk all roots in parallel; the shared `visited` set prevents duplicate work.
-      await Promise.all(roots.map((root) => listFilesRecursively(conn, root, recordings)));
+      for (const root of roots) {
+        await listFilesRecursively(conn, root, recordings);
+      }
 
       const unique = new Map();
       const byFilename = new Map();

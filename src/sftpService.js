@@ -1,8 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { PassThrough } = require('stream');
 const SftpClient = require('ssh2-sftp-client');
-const ftp = require('basic-ftp');
 const config = require('./config');
 const { parseRecordingFilename } = require('./recordingParser');
 
@@ -35,13 +33,19 @@ function remotePathFor(filename) {
 
 function formatConnectionError(err) {
   const msg = err && err.message ? err.message : String(err);
-  const proto = config.sftp.protocol.toUpperCase();
-  const hint = config.sftp.protocol === 'sftp'
-    ? ' Check SFTP_HOST/SFTP_PORT (SFTP uses SSH, usually port 22, not FTP port 21), credentials, and network/firewall access.'
-    : ' Check SFTP_HOST/SFTP_PORT (FTP usually uses port 21), credentials, passive mode/firewall access, and whether FTPS is required (SFTP_SECURE=true).';
-  const e = new Error(`${proto} connection failed: ${msg}.${hint}`);
+  const e = new Error(`SFTP connection failed: ${msg}. Check SFTP_HOST/SFTP_PORT (SSH, usually port 22), credentials, and network/firewall access.`);
   e.cause = err;
   return e;
+}
+
+function loadPrivateKey() {
+  if (config.sftp.privateKeyContent) {
+    return config.sftp.privateKeyContent;
+  }
+  if (config.sftp.privateKeyPath) {
+    return fs.readFileSync(path.resolve(process.cwd(), config.sftp.privateKeyPath));
+  }
+  return null;
 }
 
 async function createSftpConnection() {
@@ -52,11 +56,13 @@ async function createSftpConnection() {
     username: config.sftp.username,
     readyTimeout: 20000,
     retries: 1,
+    keepaliveInterval: 10000,
+    keepaliveCountMax: 3,
   };
 
-  if (config.sftp.privateKeyPath) {
-    const keyPath = path.resolve(process.cwd(), config.sftp.privateKeyPath);
-    options.privateKey = fs.readFileSync(keyPath);
+  const privateKey = loadPrivateKey();
+  if (privateKey) {
+    options.privateKey = privateKey;
     if (config.sftp.passphrase) options.passphrase = config.sftp.passphrase;
   } else {
     options.password = config.sftp.password;
@@ -76,7 +82,11 @@ async function createSftpConnection() {
     },
     async stat(remotePath) {
       const s = await client.stat(remotePath);
-      return { size: typeof s.size === 'number' ? s.size : null, modifiedAt: s.modifyTime ? new Date(s.modifyTime).toISOString() : null, isFile: s.isFile };
+      return {
+        size: typeof s.size === 'number' ? s.size : null,
+        modifiedAt: s.modifyTime ? new Date(s.modifyTime).toISOString() : null,
+        isFile: s.isFile,
+      };
     },
     async createReadStream(remotePath, opts = {}) {
       const streamOpts = {};
@@ -93,113 +103,7 @@ async function createSftpConnection() {
   };
 }
 
-async function createFtpConnection() {
-  const client = new ftp.Client(20000);
-  client.ftp.verbose = false;
-  try {
-    await client.access({
-      host: config.sftp.host,
-      port: config.sftp.port,
-      user: config.sftp.username,
-      password: config.sftp.password,
-      secure: config.sftp.secure,
-      secureOptions: { rejectUnauthorized: false },
-    });
-  } catch (err) {
-    client.close();
-    throw formatConnectionError(err);
-  }
-
-  return {
-    protocol: 'ftp',
-    async list(dir) {
-      const items = await client.list(dir);
-      return items.map((it) => ({
-        name: it.name,
-        type: it.isFile ? '-' : it.isDirectory ? 'd' : it.isSymbolicLink ? 'l' : '?',
-        size: typeof it.size === 'number' ? it.size : null,
-        modifyTime: it.modifiedAt ? it.modifiedAt.getTime() : null,
-      }));
-    },
-    async stat(remotePath) {
-      // basic-ftp has size() and lastMod(), but no single stat. Try size; fall back to list.
-      let size = null;
-      let modifiedAt = null;
-      try { size = await client.size(remotePath); } catch (_) {}
-      try { const d = await client.lastMod(remotePath); if (d) modifiedAt = d.toISOString(); } catch (_) {}
-      if (size === null) {
-        // Fallback: list parent dir
-        const dir = path.posix.dirname(remotePath);
-        const base = path.posix.basename(remotePath);
-        const items = await client.list(dir);
-        const found = items.find((it) => it.name === base);
-        if (!found) {
-          const e = new Error(`No such file: ${remotePath}`);
-          e.code = 'ENOENT';
-          throw e;
-        }
-        size = typeof found.size === 'number' ? found.size : null;
-        modifiedAt = found.modifiedAt ? found.modifiedAt.toISOString() : null;
-        return { size, modifiedAt, isFile: found.isFile };
-      }
-      return { size, modifiedAt, isFile: true };
-    },
-    async createReadStream(remotePath, opts = {}) {
-      const startAt = typeof opts.start === 'number' && opts.start > 0 ? opts.start : 0;
-      const endAt = typeof opts.end === 'number' ? opts.end : null;
-      const pt = new PassThrough();
-      let finished = false;
-
-      // Limit bytes if end is specified (FTP downloadTo only supports startAt).
-      let out = pt;
-      if (endAt !== null) {
-        const max = endAt - startAt + 1;
-        let sent = 0;
-        let ended = false;
-        const limiter = new PassThrough({
-          transform(chunk, enc, cb) {
-            if (ended || sent >= max) return cb();
-            const remaining = max - sent;
-            if (chunk.length <= remaining) {
-              sent += chunk.length;
-              const done = sent >= max;
-              if (done) ended = true;
-              cb(null, chunk);
-              if (done) limiter.end();
-              return;
-            }
-            const slice = chunk.slice(0, remaining);
-            sent += remaining;
-            ended = true;
-            cb(null, slice);
-            limiter.end();
-          },
-        });
-        pt.pipe(limiter);
-        out = limiter;
-      }
-
-      const downloadPromise = client.downloadTo(pt, remotePath, startAt)
-        .then(() => { finished = true; if (!pt.writableEnded && !pt.destroyed) pt.end(); })
-        .catch((err) => {
-          finished = true;
-          if (!pt.destroyed) pt.destroy(err);
-        });
-
-      // Attach for caller awareness/debugging (not required).
-      out._downloadPromise = downloadPromise;
-      out._finished = () => finished;
-      return out;
-    },
-    async close() {
-      try { client.close(); } catch (_) {}
-    },
-    _raw: client,
-  };
-}
-
 async function openConnection() {
-  if (config.sftp.protocol === 'ftp') return createFtpConnection();
   return createSftpConnection();
 }
 
@@ -228,8 +132,8 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
     }
   }
 
-  for (let i = 0; i < directories.length; i += 2) {
-    await Promise.all(directories.slice(i, i + 2).map((directory) =>
+  for (let i = 0; i < directories.length; i += 4) {
+    await Promise.all(directories.slice(i, i + 4).map((directory) =>
       listFilesRecursively(conn, directory, recordings, visited, depth + 1)
     ));
   }
@@ -352,7 +256,7 @@ async function getRecording(filename) {
       modifiedAt: stat.modifiedAt || null,
     };
   } catch (err) {
-    if (err && (err.code === 'ENOENT' || err.code === 550 || /No such file|not found/i.test(err.message || ''))) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOENT' || /No such file|not found/i.test(err.message || ''))) {
       return null;
     }
     throw err;

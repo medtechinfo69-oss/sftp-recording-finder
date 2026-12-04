@@ -1,6 +1,7 @@
 const express = require('express');
 const config = require('../config');
 const { validateCredentials } = require('../auth');
+const { createSessionToken, COOKIE_NAME, sessionCookieOptions } = require('../session');
 
 const router = express.Router();
 
@@ -16,20 +17,21 @@ router.post('/login', (req, res) => {
     return res.status(401).json({ error: 'Invalid credentials' });
   }
 
-  req.session.user = config.adminUser;
+  const token = createSessionToken(config.adminUser);
+  res.cookie(COOKIE_NAME, token, sessionCookieOptions());
   return res.json({ ok: true, user: { username: config.adminUser } });
 });
 
 router.post('/logout', (req, res) => {
-  req.session.destroy(() => {
-    res.clearCookie('connect.sid');
-    res.json({ ok: true });
-  });
+  res.clearCookie(COOKIE_NAME, { path: '/' });
+  return res.json({ ok: true });
 });
 
 router.get('/me', (req, res) => {
-  if (req.session && req.session.user === config.adminUser) {
-    return res.json({ authenticated: true, user: { username: config.adminUser } });
+  const { getSessionUser } = require('../session');
+  const user = getSessionUser(req);
+  if (user) {
+    return res.json({ authenticated: true, user: { username: user } });
   }
   return res.json({ authenticated: false });
 });

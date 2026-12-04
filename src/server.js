@@ -1,6 +1,5 @@
 const path = require('path');
 const express = require('express');
-const session = require('express-session');
 const helmet = require('helmet');
 const config = require('./config');
 const authRoutes = require('./routes/auth');
@@ -34,20 +33,29 @@ app.use(helmet({
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: false }));
 
-app.use(session({
-  name: 'srf.sid',
-  secret: config.sessionSecret,
-  resave: false,
-  saveUninitialized: false,
-  cookie: {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.SECURE_COOKIES === 'true',
-    maxAge: 1000 * 60 * 60 * 8, // 8 hours
-  },
-}));
+// Simple in-memory rate limiter for the login endpoint (brute-force protection).
+const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
 
-// API routes
+function rateLimitLogin(req, res, next) {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || now - entry.start > LOGIN_WINDOW_MS) {
+    loginAttempts.set(key, { start: now, count: 1 });
+    return next();
+  }
+  entry.count += 1;
+  if (entry.count > LOGIN_MAX_ATTEMPTS) {
+    const retryIn = Math.ceil((entry.start + LOGIN_WINDOW_MS - now) / 1000);
+    return res.status(429).json({ error: 'Too many login attempts. Try again later.' });
+  }
+  return next();
+}
+
+// API routes (login is rate limited first to slow down brute-force attempts)
+app.use('/api/login', rateLimitLogin);
 app.use('/api', authRoutes);
 app.use('/api', recordingsRoutes);
 
@@ -74,12 +82,21 @@ app.use((err, req, res, next) => {
   res.status(502).json({ error: 'The server could not complete the request. Check the SFTP connection and retry.' });
 });
 
-app.listen(config.port, () => {
-  console.log(`SFTP Recording Finder listening on http://localhost:${config.port}`);
-  console.log(`Storage: ${config.sftp.protocol.toUpperCase()} ${config.sftp.host}:${config.sftp.port}, remote dir: ${config.sftp.remoteDir}`);
+function start() {
+  app.listen(config.port, () => {
+    console.log(`SFTP Recording Finder listening on http://localhost:${config.port}`);
+    console.log(`Storage: SFTP ${config.sftp.host}:${config.sftp.port}, remote dir: ${config.sftp.remoteDir}`);
 
-  const { listRecordings } = require('./sftpService');
-  listRecordings()
-    .then((recordings) => console.log(`[cache] Indexed ${recordings.length} recordings across ${config.sftp.remoteDirs.length} SFTP roots`))
-    .catch((err) => console.warn(`[cache] Initial SFTP index failed: ${err.message}`));
-});
+    const { listRecordings } = require('./sftpService');
+    listRecordings()
+      .then((recordings) => console.log(`[cache] Indexed ${recordings.length} recordings across ${config.sftp.remoteDirs.length} SFTP roots`))
+      .catch((err) => console.warn(`[cache] Initial SFTP index failed: ${err.message}`));
+  });
+}
+
+// Export the app for Vercel serverless functions; only listen when run directly.
+module.exports = app;
+
+if (require.main === module) {
+  start();
+}

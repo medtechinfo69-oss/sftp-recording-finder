@@ -147,6 +147,7 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
     console.warn(`[sftp] skipping unreadable directory ${normalizedDir}: ${err.message}`);
     return;
   }
+  let skippedFiles = 0;
   const directories = [];
   for (const entry of entries) {
     if (!entry || !entry.name) continue;
@@ -155,7 +156,10 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
       directories.push(remotePath);
     } else if (entry.type === '-') {
       const parsed = parseRecordingFilename(entry.name);
-      if (!parsed) continue;
+      if (!parsed) {
+        skippedFiles++;
+        continue;
+      }
       recordings.push({
         ...parsed,
         remotePath,
@@ -167,9 +171,10 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
 
   for (let i = 0; i < directories.length; i += 4) {
     await Promise.all(directories.slice(i, i + 4).map((directory) =>
-      listFilesRecursively(conn, directory, recordings, visited, depth + 1)
+      listFilesRecursively(conn, directory, recordings, visited, depth + 1).then((n) => { skippedFiles += n; })
     ));
   }
+  return skippedFiles;
 }
 
 async function buildRecordingIndex() {
@@ -189,13 +194,16 @@ async function buildRecordingIndex() {
       const conn = await openConnection();
       try {
         const recordings = [];
-        await listFilesRecursively(conn, root, recordings);
-        return recordings;
+        const skipped = await listFilesRecursively(conn, root, recordings);
+        return { recordings, skipped };
       } finally {
         await conn.close().catch(() => {});
       }
     }));
-    const recordings = perRoot.flat();
+    const recordings = perRoot.flatMap((r) => r.recordings);
+    let totalSkipped = 0;
+    for (const r of perRoot) totalSkipped += r.skipped;
+    console.log(`[sftp] index build: ${recordings.length} recordings indexed, ${totalSkipped} files skipped (unparseable)`);
 
       const unique = new Map();
       const byFilename = new Map();
@@ -264,10 +272,20 @@ async function searchRecordingIndex(phoneQuery = '', dateFrom = '', dateTo = '')
 async function searchRecordingMatches(phoneQuery, agentCode) {
   await buildRecordingIndex();
   const agent = String(agentCode || '').trim();
-  const candidates = agent ? (recordingSearchIndex.byAgent.get(agent) || []) : recordingIndexCache;
   const query = String(phoneQuery || '').trim();
-  if (!query) return candidates;
-  return candidates.filter((recording) => recording.phoneNormalized.includes(query));
+  if (!query) {
+    return agent ? (recordingSearchIndex.byAgent.get(agent) || []) : recordingIndexCache;
+  }
+
+  // First try matching phone + agent code together.
+  const agentCandidates = agent ? (recordingSearchIndex.byAgent.get(agent) || []) : [];
+  const agentMatches = agentCandidates.filter((recording) => recording.phoneNormalized.includes(query));
+  if (agentMatches.length > 0) return agentMatches;
+
+  // Fallback: the agent code in the XLSX may not match the agent code embedded
+  // in the filename. Force a phone-only search across ALL recordings (all roots)
+  // so a number is never missed just because the agent code differs.
+  return recordingIndexCache.filter((recording) => recording.phoneNormalized.includes(query));
 }
 
 async function findRecordingPath(conn, filename) {

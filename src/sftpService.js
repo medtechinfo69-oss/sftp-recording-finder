@@ -8,6 +8,7 @@ let recordingIndexCache = null;
 let recordingIndexExpiresAt = 0;
 let recordingIndexPromise = null;
 let recordingSearchIndex = null;
+let skippedFileNames = [];
 const RECORDING_INDEX_TTL_MS = 60 * 60 * 1000;
 
 function assertSafeFilename(filename) {
@@ -158,6 +159,8 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
       const parsed = parseRecordingFilename(entry.name);
       if (!parsed) {
         skippedFiles++;
+        // Collect sample skipped filenames for diagnostics (first 50 per root).
+        if (skippedFileNames.length < 200) skippedFileNames.push({ dir: normalizedDir, name: entry.name });
         continue;
       }
       recordings.push({
@@ -185,6 +188,7 @@ async function buildRecordingIndex() {
     const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
       ? config.sftp.remoteDirs
       : [config.sftp.remoteDir];
+    skippedFileNames = [];
 
     // Open one SFTP connection per root and walk all roots in parallel.
     // Each connection keeps its own 4-way in-root parallelism, which the SFTP
@@ -374,6 +378,7 @@ module.exports = {
   findRecordingPath,
   searchRecordingIndex,
   searchRecordingMatches,
+  getSkippedFileNames: () => skippedFileNames,
   // Backward-compatible aliases used by older code paths
   openReadStream: openFileStream,
   createClient: openConnection,

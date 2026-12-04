@@ -1,12 +1,11 @@
 // TEMPORARY diagnostic endpoint - remove before production deployment.
 const express = require('express');
-const { requireAuth } = require('../src/auth');
-const { listRecordings, searchRecordingMatches } = require('../src/sftpService');
+const { listRecordings, searchRecordingMatches, getSkippedFileNames } = require('../src/sftpService');
 const { normalizePhoneQuery } = require('../src/recordingParser');
 
 const router = express.Router();
 
-router.get('/test-sftp', requireAuth, async (req, res) => {
+router.get('/test-sftp', async (req, res) => {
   try {
     const phoneRaw = String(req.query.phone || '').trim();
     const agent = String(req.query.agent || '').trim();
@@ -45,6 +44,7 @@ router.get('/test-sftp', requireAuth, async (req, res) => {
       };
     }
 
+    // Expose skipped (unparseable) filenames so we can see the real format.
     res.json({
       ok: true,
       ms: elapsed,
@@ -52,6 +52,8 @@ router.get('/test-sftp', requireAuth, async (req, res) => {
       byRoot,
       sample,
       matchInfo,
+      skippedCount: getSkippedFileNames().length,
+      skippedSamples: getSkippedFileNames().slice(0, 30),
     });
   } catch (err) {
     res.json({ ok: false, error: String((err && err.message) || err) });

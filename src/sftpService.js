@@ -195,7 +195,9 @@ async function buildRecordingIndex() {
       try {
         const recordings = [];
         const skipped = await listFilesRecursively(conn, root, recordings);
-        return { recordings, skipped };
+        // Tag each recording with its root folder so diagnostics can verify coverage.
+        for (const rec of recordings) rec.root = root;
+        return { root, recordings, skipped };
       } finally {
         await conn.close().catch(() => {});
       }
@@ -203,7 +205,10 @@ async function buildRecordingIndex() {
     const recordings = perRoot.flatMap((r) => r.recordings);
     let totalSkipped = 0;
     for (const r of perRoot) totalSkipped += r.skipped;
-    console.log(`[sftp] index build: ${recordings.length} recordings indexed, ${totalSkipped} files skipped (unparseable)`);
+    for (const r of perRoot) {
+      console.log(`[sftp] root ${r.root}: ${r.recordings.length} recordings, ${r.skipped} skipped`);
+    }
+    console.log(`[sftp] index build: ${recordings.length} recordings indexed across ${perRoot.length} roots, ${totalSkipped} files skipped (unparseable)`);
 
       const unique = new Map();
       const byFilename = new Map();
@@ -277,7 +282,8 @@ async function searchRecordingMatches(phoneQuery, agentCode) {
     return agent ? (recordingSearchIndex.byAgent.get(agent) || []) : recordingIndexCache;
   }
 
-  // First try matching phone + agent code together.
+  // First: match phone + agent code together. Show only records with the SAME
+  // agent code so the download matches the expected agent.
   const agentCandidates = agent ? (recordingSearchIndex.byAgent.get(agent) || []) : [];
   const agentMatches = agentCandidates.filter((recording) => recording.phoneNormalized.includes(query));
   if (agentMatches.length > 0) return agentMatches;
@@ -285,7 +291,20 @@ async function searchRecordingMatches(phoneQuery, agentCode) {
   // Fallback: the agent code in the XLSX may not match the agent code embedded
   // in the filename. Force a phone-only search across ALL recordings (all roots)
   // so a number is never missed just because the agent code differs.
-  return recordingIndexCache.filter((recording) => recording.phoneNormalized.includes(query));
+  // Return ONE record per phone number (earliest timestamp) to avoid showing
+  // multiple duplicate rows for the same phone across folders.
+  const seenPhones = new Set();
+  const phoneMatches = [];
+  for (const recording of recordingIndexCache) {
+    if (!recording.phoneNormalized.includes(query)) continue;
+    const key = recording.phoneNormalized;
+    if (seenPhones.has(key)) continue;
+    seenPhones.add(key);
+    phoneMatches.push(recording);
+  }
+  // Sort by timestamp ascending so the earliest recording for a phone is shown.
+  phoneMatches.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
+  return phoneMatches;
 }
 
 async function findRecordingPath(conn, filename) {

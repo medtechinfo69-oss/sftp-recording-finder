@@ -8,13 +8,19 @@ const router = express.Router();
 
 router.get('/test-sftp', requireAuth, async (req, res) => {
   try {
-    const timeout = parseInt(req.query.timeout || '0', 10) || 0;
     const phoneRaw = String(req.query.phone || '').trim();
     const agent = String(req.query.agent || '').trim();
     const start = Date.now();
 
     const index = await listRecordings();
     const elapsed = Date.now() - start;
+
+    // Per-root counts.
+    const byRoot = {};
+    for (const r of index) {
+      const key = r.root || 'unknown';
+      byRoot[key] = (byRoot[key] || 0) + 1;
+    }
 
     let sample = [];
     try {
@@ -30,7 +36,12 @@ router.get('/test-sftp', requireAuth, async (req, res) => {
         phoneNorm: norm,
         agent,
         matchedCount: matched.length,
-        sampleMatches: matched.slice(0, 3).map((m) => m.filename),
+        sampleMatches: matched.slice(0, 5).map((m) => ({
+          filename: m.filename,
+          root: m.root,
+          field1: m.field1,
+          phone: m.phone,
+        })),
       };
     }
 
@@ -38,6 +49,7 @@ router.get('/test-sftp', requireAuth, async (req, res) => {
       ok: true,
       ms: elapsed,
       count: index.length,
+      byRoot,
       sample,
       matchInfo,
     });

@@ -153,8 +153,8 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
     }
   }
 
-  for (let i = 0; i < directories.length; i += 8) {
-    await Promise.all(directories.slice(i, i + 8).map((directory) =>
+  for (let i = 0; i < directories.length; i += 16) {
+    await Promise.all(directories.slice(i, i + 16).map((directory) =>
       listFilesRecursively(conn, directory, recordings, visited, depth + 1)
     ));
   }

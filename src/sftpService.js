@@ -107,7 +107,7 @@ async function openConnection() {
   return createSftpConnection();
 }
 
-async function listWithTimeout(conn, dir, ms = 6000) {
+async function listWithTimeout(conn, dir, ms = 4000) {
   let timer;
   try {
     return await Promise.race([
@@ -121,7 +121,7 @@ async function listWithTimeout(conn, dir, ms = 6000) {
   }
 }
 
-async function listDirWithRetry(conn, dir, attempts = 2) {
+async function listDirWithRetry(conn, dir, attempts = 1) {
   let lastErr;
   for (let i = 0; i < attempts; i++) {
     try {

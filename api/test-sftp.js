@@ -1,27 +1,16 @@
-// Temporary diagnostic: tests SFTP connectivity from Vercel's network.
-const fs = require('fs');
-const SftpClient = require('ssh2-sftp-client');
-const config = require('../src/config');
+// Temporary diagnostic: runs the app's full recording index build from Vercel.
+const { listRecordings } = require('../src/sftpService');
 
 module.exports = async (req, res) => {
   const started = Date.now();
-  const client = new SftpClient();
+  const timeoutMs = parseInt(req.query.timeout || '120', 10) * 1000;
   try {
-    const key = config.sftp.privateKeyContent
-      ? config.sftp.privateKeyContent
-      : fs.readFileSync(config.sftp.privateKeyPath);
-    await client.connect({
-      host: config.sftp.host,
-      port: config.sftp.port,
-      username: config.sftp.username,
-      privateKey: key,
-      readyTimeout: 15000,
-    });
-    const entries = await client.list(config.sftp.remoteDir || '.');
-    await client.end();
-    return res.json({ ok: true, ms: Date.now() - started, entries: entries.length, sample: entries.slice(0, 3).map((e) => e.name) });
+    const recordings = await Promise.race([
+      listRecordings(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`index build timed out after ${timeoutMs / 1000}s`)), timeoutMs)),
+    ]);
+    return res.json({ ok: true, ms: Date.now() - started, count: recordings.length, sample: recordings.slice(0, 3).map((r) => r.filename) });
   } catch (err) {
-    try { await client.end(); } catch (_) {}
     return res.status(502).json({ ok: false, ms: Date.now() - started, error: err.message });
   }
 };

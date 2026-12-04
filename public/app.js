@@ -702,20 +702,20 @@
 
         const form = document.createElement('form');
         form.method = 'POST';
-        form.action = '/api/download-zip';
+        form.action = '/api/download-zip-file';
         form.target = '_blank';
         form.enctype = 'application/x-www-form-urlencoded';
 
-        const csrfField = document.createElement('input');
-        csrfField.type = 'hidden';
-        csrfField.name = 'filenames';
-        csrfField.value = JSON.stringify(batch);
-        form.appendChild(csrfField);
+        const field = document.createElement('input');
+        field.type = 'hidden';
+        field.name = 'filenames';
+        field.value = JSON.stringify(batch);
+        form.appendChild(field);
         document.body.appendChild(form);
         form.submit();
         form.remove();
 
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await new Promise((resolve) => setTimeout(resolve, 2500));
       }
     } catch (err) {
       console.error(err);

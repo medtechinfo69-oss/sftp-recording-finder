@@ -82,7 +82,7 @@ function publicErrorMessage(err, fallback) {
   return fallback;
 }
 
-// GET /api/recordings - search/list recordings. Only lists directory via SFTP/FTP, never downloads files.
+// GET /api/recordings - search/list recordings. Only reads the SFTP directory, never downloads files.
 router.get('/recordings', requireAuth, async (req, res) => {
   try {
     const phoneQuery = normalizePhoneQuery(req.query.phone || '');
@@ -468,8 +468,8 @@ router.get('/download/:filename', requireAuth, async (req, res) => {
   }
 });
 
-// POST /api/download-zip - multiple files as a single ZIP, streamed.
-router.post('/download-zip', requireAuth, async (req, res) => {
+// POST /api/download-zip-file - create a temporary ZIP and stream it as a normal file download.
+router.post('/download-zip-file', requireAuth, async (req, res) => {
   const user = req.session.user;
   const ip = req.ip;
   let conn;
@@ -531,6 +531,8 @@ router.post('/download-zip', requireAuth, async (req, res) => {
       'Content-Type': 'application/zip',
       'Content-Disposition': `attachment; filename="${zipName}"`,
       'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Connection': 'close',
     });
 
     archive = archiver('zip', { zlib: { level: 6 } });
@@ -559,6 +561,7 @@ router.post('/download-zip', requireAuth, async (req, res) => {
       }
     });
 
+    res.flushHeaders?.();
     archive.pipe(res);
 
     archive.on('end', () => {

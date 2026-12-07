@@ -22,9 +22,12 @@ const jobs = new Map(); // jobId -> job state
 
 const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 
-let spansMultipleYears = false;
-
-function zipEntryPath(rec, filename) {
+/**
+ * Build the ZIP entry path (folders inside the archive).
+ * spansMultipleYears is passed per-call (NOT module-level) so concurrent
+ * export jobs never interfere with each other's folder naming.
+ */
+function zipEntryPath(rec, filename, spansMultipleYears) {
   const p = rec || parseRecordingFilename(filename);
   if (!p || !p.dateRaw) return `Unknown/Unknown/Unknown/${filename}`;
   const year = p.dateRaw.slice(0, 4);
@@ -93,6 +96,26 @@ async function closePool(pool) {
   for (const c of pool) { try { await c.close(); } catch (_) {} }
 }
 
+/**
+ * Append a remote SFTP stream to the archive and WAIT for archiver to finish
+ * consuming it. archiver.append(stream, options, callback) returns a callback
+ * that fires only after the stream data is fully written to the archive.
+ * Awaiting this is critical: if finalize() is called while archiver is still
+ * buffering a stream, the ZIP central directory references truncated/missing
+ * data and the archive is corrupt ("error when opening the file").
+ */
+function appendStreamToArchive(archive, stream, entryPath) {
+  return new Promise((resolve, reject) => {
+    archive.append(stream, { name: entryPath }, (err) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
 async function runExport(job, filenames) {
   job.status = 'running';
   job.startedAt = Date.now();
@@ -137,7 +160,6 @@ async function runExport(job, filenames) {
   if (missing.length > 0) {
     console.log(`[export] ${missing.length} file(s) missing from index, running live scan`);
     try {
-      // Scan once for each unique missing filename across all roots.
       const foundPaths = await liveScanForFilenames(missing);
       for (const name of missing) {
         const remotePath = foundPaths.get(name);
@@ -162,6 +184,7 @@ async function runExport(job, filenames) {
 
   const archive = archiver('zip', { zlib: { level: 6 } });
   const output = fs.createWriteStream(zipPath);
+
   // Track output-stream errors so finalize() rejects if the file write fails.
   const outputError = new Promise((_, reject) => {
     output.on('error', reject);
@@ -175,8 +198,7 @@ async function runExport(job, filenames) {
   if (resolved.length === 0) {
     archive.append(JSON.stringify({ error: 'No files could be resolved' }, null, 2), { name: 'export-error.json' });
     try {
-      await archive.finalize();
-      await outputError.catch(() => {});
+      await Promise.race([archive.finalize(), outputError]);
       finishJob(job, zipPath);
     } catch (err) {
       throw err;
@@ -185,8 +207,10 @@ async function runExport(job, filenames) {
   }
 
   // Determine if the export spans multiple years (affects ZIP folder naming).
+  // Computed locally and passed to zipEntryPath() — NOT stored on a
+  // module-level variable (which would be corrupted by concurrent jobs).
   const years = new Set(resolved.map((r) => r.parsed && r.parsed.dateRaw ? r.parsed.dateRaw.slice(0, 4) : null).filter(Boolean));
-  spansMultipleYears = years.size > 1;
+  const spansMultipleYears = years.size > 1;
 
   const pool = await openPool(CONNECTION_POOL);
   const startTime = Date.now();
@@ -200,21 +224,14 @@ async function runExport(job, filenames) {
     while (cursor < resolved.length) {
       const i = cursor++;
       const { name, remotePath, parsed } = resolved[i];
-      const entryPath = zipEntryPath(parsed, name);
+      const entryPath = zipEntryPath(parsed, name, spansMultipleYears);
       try {
         await conn.stat(remotePath);
         const s = await conn.createReadStream(remotePath);
-        await new Promise((res) => {
-          let settled = false;
-          const finish = () => { if (!settled) { settled = true; res(); } };
-          s.on('end', finish);
-          s.on('close', finish);
-          s.on('error', (e) => {
-            console.error(`[export] stream error ${name}:`, e.message);
-            finish();
-          });
-          archive.append(s, { name: entryPath });
-        });
+        // CRITICAL: await the append callback so archiver finishes consuming
+        // the stream BEFORE we move on. Otherwise finalize() may race with
+        // unfinished streams and produce a corrupt ZIP.
+        await appendStreamToArchive(archive, s, entryPath);
         job.processed++;
       } catch (err) {
         console.error(`[export] failed ${name}:`, err.message);
@@ -245,6 +262,8 @@ async function runExport(job, filenames) {
       archive.append(JSON.stringify({ failed: job.failedFiles }, null, 2), { name: 'download-errors.json' });
     }
 
+    // finalize() runs AFTER all streams are appended. Since each
+    // appendStreamToArchive is awaited, all entries are fully consumed here.
     await Promise.race([archive.finalize(), outputError]);
     finishJob(job, zipPath);
   } finally {

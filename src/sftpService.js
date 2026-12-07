@@ -460,7 +460,19 @@ async function searchRecordingIndex(phoneQuery = '', dateFrom = '', dateTo = '')
 
   const from = dateFrom ? dateFrom.replace(/-/g, '') : '';
   const to = dateTo ? dateTo.replace(/-/g, '') : '';
-  return candidates.filter((r) => (!from || r.dateRaw >= from) && (!to || r.dateRaw <= to));
+  const filtered = candidates.filter((r) => (!from || r.dateRaw >= from) && (!to || r.dateRaw <= to));
+
+  // Deduplicate to ONE recording per phone number (earliest), matching the
+  // import behavior (N numbers → N results, never multiple rows for the same
+  // phone across folders).
+  const byPhone = new Map();
+  for (const r of filtered) {
+    const key = r.phoneNormalized;
+    if (!key) { byPhone.set(r.filename, r); continue; }
+    const existing = byPhone.get(key);
+    if (!existing || r.timestamp < existing.timestamp) byPhone.set(key, r);
+  }
+  return Array.from(byPhone.values());
 }
 
 /**

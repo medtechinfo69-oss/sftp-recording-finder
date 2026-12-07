@@ -12,9 +12,8 @@ router.get('/test-sftp', async (req, res) => {
       ? config.sftp.remoteDirs
       : [config.sftp.remoteDir];
 
-    // Test SFTP connectivity + list top-level of each root (fast, no recursive walk).
-    const rootResults = [];
-    for (const root of roots) {
+    // Test SFTP connectivity + list top-level of each root in parallel (fast).
+    const rootResults = await Promise.all(roots.map(async (root) => {
       const r = { root, ok: false, dirs: [], files: 0, error: null };
       try {
         const conn = await openConnection();
@@ -31,8 +30,8 @@ router.get('/test-sftp', async (req, res) => {
       } catch (err) {
         r.error = err.message;
       }
-      rootResults.push(r);
-    }
+      return r;
+    }));
 
     // Report index status (from cache only, no rebuild).
     const indexInfo = {

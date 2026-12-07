@@ -30,13 +30,7 @@ function remotePathFor(filename) {
 
 function formatConnectionError(err) {
   const msg = err && err.message ? err.message : String(err);
-<<<<<<< HEAD
-  const proto = config.sftp.protocol.toUpperCase();
-  const hint = ' Check SFTP_HOST/SFTP_PORT (SFTP uses SSH on port 22), credentials, private key, and network/firewall access.';
-  const e = new Error(`${proto} connection failed: ${msg}.${hint}`);
-=======
-  const e = new Error(`SFTP connection failed: ${msg}. Check SFTP_HOST/SFTP_PORT (SSH, usually port 22), credentials, and network/firewall access.`);
->>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
+  const e = new Error(`SFTP connection failed: ${msg}. Check SFTP_HOST/SFTP_PORT (SSH, usually port 22), credentials, private key, and network/firewall access.`);
   e.cause = err;
   return e;
 }
@@ -148,7 +142,11 @@ function makeIndex(recordings, meta) {
   const byFilename = new Map();
   const byPhoneKey = new Map();
   const byAgent = new Map();
-  for (const rec of recordings) {
+  // Keep the index pre-sorted newest-first so the default search order needs no per-request sort.
+  const ordered = [...recordings].sort((a, b) =>
+    (b.timestamp > a.timestamp ? 1 : b.timestamp < a.timestamp ? -1 : 0)
+    || (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0));
+  for (const rec of ordered) {
     if (byFilename.has(rec.filename)) continue;
     byFilename.set(rec.filename, rec);
     const agent = String(rec.field1 || '').trim();

@@ -83,9 +83,6 @@ function publicErrorMessage(err, fallback) {
   return fallback;
 }
 
-<<<<<<< HEAD
-// GET /api/recordings - search/list recordings. Only reads the SFTP directory, never downloads files.
-=======
 // --- Import store (in-memory, TTL) ---------------------------------------------
 // A lightweight store for imported XLSX rows + their match results. The browser
 // only holds an opaque id in an httpOnly cookie; all data stays on the server.
@@ -132,24 +129,50 @@ async function mapWithConcurrency(items, limit, fn) {
   return results;
 }
 
+function toPublicRecording(r) {
+  return {
+    filename: r.filename,
+    field1: r.field1,
+    dateRaw: r.dateRaw,
+    dateFormatted: r.dateFormatted,
+    timeFormatted: r.timeFormatted,
+    timestamp: r.timestamp,
+    callId: r.callId,
+    phone: r.phone,
+    size: r.size,
+  };
+}
+
+// GET /api/recordings/filenames - every filename matching the filters (for "select all" + export).
+router.get('/recordings/filenames', requireAuth, async (req, res) => {
+  try {
+    const phoneQuery = normalizePhoneQuery(req.query.phone || '');
+    const dateFrom = parseDateInput(req.query.dateFrom || '');
+    const dateTo = parseDateInput(req.query.dateTo || '');
+    const filtered = await searchRecordingIndex(phoneQuery, dateFrom, dateTo);
+    res.json({ filenames: filtered.map((r) => r.filename), total: filtered.length });
+  } catch (err) {
+    console.error('[recordings] filenames error:', err.message);
+    res.status(502).json({ error: publicErrorMessage(err, 'Failed to list recordings') });
+  }
+});
+
 // GET /api/recordings - search/list recordings. Only lists directory via SFTP, never downloads files.
->>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
 router.get('/recordings', requireAuth, async (req, res) => {
   try {
     const phoneQuery = normalizePhoneQuery(req.query.phone || '');
     const dateFrom = parseDateInput(req.query.dateFrom || '');
     const dateTo = parseDateInput(req.query.dateTo || '');
-    const limitRaw = String(req.query.limit || '').toLowerCase();
-    const limitAll = limitRaw === 'all' || limitRaw === '0';
-    const limit = limitAll ? Number.MAX_SAFE_INTEGER : sanitizeLimit(req.query.limit, 50, 500);
+    const limit = sanitizeLimit(req.query.limit, 200, 1000);
     const offset = Math.max(0, parseInt(req.query.offset || '0', 10) || 0);
     const sortBy = String(req.query.sort || 'timestamp');
     const order = String(req.query.order || 'desc') === 'asc' ? 'asc' : 'desc';
 
     const filtered = await searchRecordingIndex(phoneQuery, dateFrom, dateTo);
-    const sorted = sortRecordings(filtered, sortBy, order);
+    const isDefaultOrder = (sortBy === 'timestamp' || sortBy === 'date') && order === 'desc';
+    const sorted = isDefaultOrder ? filtered : sortRecordings(filtered, sortBy, order);
     const total = sorted.length;
-    const pageItems = sorted.slice(offset, offset + limit);
+    const pageItems = sorted.slice(offset, offset + limit).map(toPublicRecording);
 
     res.json({
       items: pageItems,
@@ -572,15 +595,9 @@ router.get('/download/:filename', requireAuth, async (req, res) => {
   }
 });
 
-<<<<<<< HEAD
-// POST /api/download-zip-file - create a temporary ZIP and stream it as a normal file download.
-router.post('/download-zip-file', requireAuth, async (req, res) => {
-  const user = req.session.user;
-=======
-// POST /api/download-zip - multiple files as a single ZIP, streamed.
-router.post('/download-zip', requireAuth, async (req, res) => {
+// POST /api/download-zip-file - stream a ZIP directly to the browser as a normal file download.
+router.post(['/download-zip-file', '/download-zip'], requireAuth, async (req, res) => {
   const user = req.sessionUser;
->>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
   const ip = req.ip;
   let conn;
   let archive;
@@ -645,7 +662,8 @@ router.post('/download-zip', requireAuth, async (req, res) => {
       'Connection': 'close',
     });
 
-    archive = archiver('zip', { zlib: { level: 6 } });
+    // Audio is already compressed; storing avoids burning CPU for ~0% size gain.
+    archive = archiver('zip', { store: true });
     const failed = [];
     let logged = false;
     const done = (status, details) => {

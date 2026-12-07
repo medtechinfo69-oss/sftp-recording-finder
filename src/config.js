@@ -20,12 +20,8 @@ function optional(name, fallback = '') {
   return value === undefined || value === '' ? fallback : value;
 }
 
-<<<<<<< HEAD
-const port = parseInt(optional('SFTP_PORT', '22'), 10);
-=======
 // SFTP only (SSH file transfer, default port 22). Plain FTP/FTPS support has been removed.
 const isProduction = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
->>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
 
 const config = {
   port: parseInt(optional('PORT', '3000'), 10),
@@ -52,13 +48,8 @@ const config = {
   downloadLogPath: path.resolve(process.cwd(), optional('DOWNLOAD_LOG_PATH', './logs/downloads.log')),
 };
 
-<<<<<<< HEAD
-if (!config.sftp.password && !config.sftp.privateKeyPath) {
-  throw new Error('Either SFTP_PASSWORD or SFTP_KEY_PATH must be set for SFTP');
-=======
 if (!config.sftp.password && !config.sftp.privateKeyPath && !config.sftp.privateKeyContent) {
   throw new Error('Either SFTP_PASSWORD, SFTP_KEY_PATH or SFTP_KEY_CONTENT must be set');
->>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
 }
 
 module.exports = config;

@@ -283,7 +283,8 @@
       headers: { 'Accept': 'application/json', ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) },
       ...options,
     });
-    if (res.status === 401) {
+    // A 401 from the login endpoint means wrong credentials, not an expired session.
+    if (res.status === 401 && path !== '/api/login') {
       state.user = null;
       showAuth(false);
       throw new Error(t('sessionExpired'));

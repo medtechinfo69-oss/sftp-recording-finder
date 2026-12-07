@@ -108,7 +108,7 @@ async function openConnection() {
   return createSftpConnection();
 }
 
-async function listWithTimeout(conn, dir, ms = 4000) {
+async function listWithTimeout(conn, dir, ms = 15000) {
   let timer;
   try {
     return await Promise.race([
@@ -122,13 +122,15 @@ async function listWithTimeout(conn, dir, ms = 4000) {
   }
 }
 
-async function listDirWithRetry(conn, dir, attempts = 1) {
+async function listDirWithRetry(conn, dir, attempts = 3) {
   let lastErr;
   for (let i = 0; i < attempts; i++) {
     try {
       return await listWithTimeout(conn, dir);
     } catch (err) {
       lastErr = err;
+      // Brief pause before retry.
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 300));
     }
   }
   throw lastErr;
@@ -255,6 +257,17 @@ async function buildRecordingIndex() {
   }
 }
 
+/**
+ * Bidirectional phone match: returns true if the recording's phone contains
+ * the query OR the query contains the recording's phone. This handles cases
+ * where one side has a country code the other lacks (e.g. filename has
+ * "767456486" but the XLSX has "+49767456486", or vice versa).
+ */
+function phoneMatches(recordingPhone, query) {
+  if (!recordingPhone || !query) return false;
+  return recordingPhone.includes(query) || query.includes(recordingPhone);
+}
+
 async function searchRecordingIndex(phoneQuery = '', dateFrom = '', dateTo = '') {
   await buildRecordingIndex();
   const query = String(phoneQuery || '').trim();
@@ -266,12 +279,14 @@ async function searchRecordingIndex(phoneQuery = '', dateFrom = '', dateTo = '')
     const gramSize = query.length >= 3 ? 3 : query.length;
     const gram = query.slice(0, gramSize);
     candidates = recordingSearchIndex.byPhoneGram.get(gram) || [];
+    // If the gram index misses (e.g. country-code mismatch), scan all recordings.
+    if (candidates.length === 0) candidates = recordingIndexCache;
   }
 
   const from = dateFrom ? dateFrom.replace(/-/g, '') : '';
   const to = dateTo ? dateTo.replace(/-/g, '') : '';
   return candidates.filter((recording) => {
-    if (query && !recording.phoneNormalized.includes(query)) return false;
+    if (query && !phoneMatches(recording.phoneNormalized, query)) return false;
     if (from && recording.dateRaw < from) return false;
     if (to && recording.dateRaw > to) return false;
     return true;
@@ -289,18 +304,19 @@ async function searchRecordingMatches(phoneQuery, agentCode) {
   // First: match phone + agent code together. Show only records with the SAME
   // agent code so the download matches the expected agent.
   const agentCandidates = agent ? (recordingSearchIndex.byAgent.get(agent) || []) : [];
-  const agentMatches = agentCandidates.filter((recording) => recording.phoneNormalized.includes(query));
+  const agentMatches = agentCandidates.filter((recording) => phoneMatches(recording.phoneNormalized, query));
   if (agentMatches.length > 0) return agentMatches;
 
   // Fallback: the agent code in the XLSX may not match the agent code embedded
   // in the filename. Force a phone-only search across ALL recordings (all roots)
   // so a number is never missed just because the agent code differs.
+  // Bidirectional matching handles country-code mismatches between XLSX and filename.
   // Return ONE record per phone number (earliest timestamp) to avoid showing
   // multiple duplicate rows for the same phone across folders.
   const seenPhones = new Set();
   const phoneMatches = [];
   for (const recording of recordingIndexCache) {
-    if (!recording.phoneNormalized.includes(query)) continue;
+    if (!phoneMatches(recording.phoneNormalized, query)) continue;
     const key = recording.phoneNormalized;
     if (seenPhones.has(key)) continue;
     seenPhones.add(key);

@@ -1,10 +1,17 @@
 const fs = require('fs');
 const os = require('os');
+const net = require('net');
 const { EventEmitter } = require('events');
 const path = require('path');
 const SftpClient = require('ssh2-sftp-client');
 const config = require('./config');
 const { parseRecordingFilename, normalizePhone } = require('./recordingParser');
+
+// Connection robustness (configurable via env for serverless tuning).
+const CONNECT_READY_TIMEOUT_MS = parseInt(process.env.SFTP_READY_TIMEOUT_MS, 10) || 30000;
+const CONNECT_ATTEMPTS = parseInt(process.env.SFTP_CONNECT_ATTEMPTS, 10) || 4;
+const CONNECT_BACKOFF_MS = parseInt(process.env.SFTP_CONNECT_BACKOFF_MS, 10) || 500;
+const TCP_PRECHECK_TIMEOUT_MS = parseInt(process.env.SFTP_TCP_PRECHECK_MS, 10) || 8000;
 
 
 function assertSafeFilename(filename) {
@@ -28,14 +35,42 @@ function remotePathFor(filename) {
   return path.posix.join(config.sftp.remoteDir, safe);
 }
 
-function formatConnectionError(err) {
+function formatConnectionError(err, host, port) {
   const msg = err && err.message ? err.message : String(err);
-  const e = new Error(`SFTP connection failed: ${msg}. Check SFTP_HOST/SFTP_PORT (SSH, usually port 22), credentials, and network/firewall access.`);
+  const target = host ? `${host}${port ? ':' + port : ''}` : '(unknown host)';
+  const e = new Error(`SFTP connection to ${target} failed: ${msg}. Check SFTP_HOST/SFTP_PORT (SSH, usually port 22), credentials, and network/firewall access.`);
   e.cause = err;
   return e;
 }
 
-function loadPrivateKey() {
+/**
+ * TCP pre-check: verify the SFTP host:port is reachable before attempting the
+ * SSH handshake. This distinguishes "server unreachable / firewalled" from
+ * "SSH handshake too slow" and gives a clearer error message.
+ */
+function tcpPrecheck(host, port, timeoutMs) {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let done = false;
+    const finish = (ok, info) => {
+      if (done) return;
+      done = true;
+      try { socket.destroy(); } catch (_) {}
+      resolve({ ok, info });
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true, 'tcp connected'));
+    socket.once('timeout', () => finish(false, `tcp timeout after ${timeoutMs}ms`));
+    socket.once('error', (err) => finish(false, err.code || err.message));
+    try {
+      socket.connect(port, host);
+    } catch (err) {
+      finish(false, err.message);
+    }
+  });
+}
+
+async function loadPrivateKey() {
   if (config.sftp.privateKeyContent) {
     return config.sftp.privateKeyContent;
   }
@@ -46,58 +81,79 @@ function loadPrivateKey() {
 }
 
 async function createSftpConnection() {
-  const client = new SftpClient();
-  const options = {
-    host: config.sftp.host,
-    port: config.sftp.port,
-    username: config.sftp.username,
-    readyTimeout: 20000,
-    retries: 1,
-    keepaliveInterval: 10000,
-    keepaliveCountMax: 3,
-  };
+  const host = config.sftp.host;
+  const port = config.sftp.port;
 
-  const privateKey = loadPrivateKey();
-  if (privateKey) {
-    options.privateKey = privateKey;
-    if (config.sftp.passphrase) options.passphrase = config.sftp.passphrase;
-  } else {
-    options.password = config.sftp.password;
+  // Pre-check TCP reachability once before the retry loop. If the host is
+  // unreachable at the TCP level, fail fast with a clear diagnostic rather
+  // than burning all SSH handshake attempts on a dead connection.
+  const precheck = await tcpPrecheck(host, port, TCP_PRECHECK_TIMEOUT_MS);
+  if (!precheck.ok) {
+    const e = new Error(`SFTP host ${host}:${port} is not reachable (${precheck.info}). Check SFTP_HOST/SFTP_PORT, network/firewall rules, and that the SSH server is running.`);
+    e.cause = new Error(precheck.info);
+    throw e;
   }
 
-  try {
-    await client.connect(options);
-  } catch (err) {
-    try { await client.end(); } catch (_) {}
-    throw formatConnectionError(err);
-  }
+  let lastErr;
+  for (let attempt = 1; attempt <= CONNECT_ATTEMPTS; attempt++) {
+    const client = new SftpClient();
+    const options = {
+      host,
+      port,
+      username: config.sftp.username,
+      readyTimeout: CONNECT_READY_TIMEOUT_MS,
+      keepaliveInterval: 10000,
+      keepaliveCountMax: 3,
+    };
 
-  return {
-    protocol: 'sftp',
-    async list(dir) {
-      return client.list(dir);
-    },
-    async stat(remotePath) {
-      const s = await client.stat(remotePath);
+    const privateKey = loadPrivateKey();
+    if (privateKey) {
+      options.privateKey = privateKey;
+      if (config.sftp.passphrase) options.passphrase = config.sftp.passphrase;
+    } else {
+      options.password = config.sftp.password;
+    }
+
+    try {
+      await client.connect(options);
       return {
-        size: typeof s.size === 'number' ? s.size : null,
-        modifiedAt: s.modifyTime ? new Date(s.modifyTime).toISOString() : null,
-        isFile: s.isFile,
+        protocol: 'sftp',
+        async list(dir) {
+          return client.list(dir);
+        },
+        async stat(remotePath) {
+          const s = await client.stat(remotePath);
+          return {
+            size: typeof s.size === 'number' ? s.size : null,
+            modifiedAt: s.modifyTime ? new Date(s.modifyTime).toISOString() : null,
+            isFile: s.isFile,
+          };
+        },
+        async createReadStream(remotePath, opts = {}) {
+          const streamOpts = {};
+          if (typeof opts.start === 'number') streamOpts.start = opts.start;
+          if (typeof opts.end === 'number') streamOpts.end = opts.end;
+          let s = client.createReadStream(remotePath, streamOpts);
+          if (s && typeof s.then === 'function') s = await s;
+          return s;
+        },
+        async close() {
+          try { await client.end(); } catch (_) {}
+        },
+        _raw: client,
       };
-    },
-    async createReadStream(remotePath, opts = {}) {
-      const streamOpts = {};
-      if (typeof opts.start === 'number') streamOpts.start = opts.start;
-      if (typeof opts.end === 'number') streamOpts.end = opts.end;
-      let s = client.createReadStream(remotePath, streamOpts);
-      if (s && typeof s.then === 'function') s = await s;
-      return s;
-    },
-    async close() {
+    } catch (err) {
+      lastErr = err;
       try { await client.end(); } catch (_) {}
-    },
-    _raw: client,
-  };
+      // Back off before retrying (cold serverless instances need time to warm up).
+      if (attempt < CONNECT_ATTEMPTS) {
+        const backoff = CONNECT_BACKOFF_MS * attempt;
+        console.warn(`[sftp] connect attempt ${attempt}/${CONNECT_ATTEMPTS} failed: ${err.message}; retrying in ${backoff}ms`);
+        await sleep(backoff);
+      }
+    }
+  }
+  throw formatConnectionError(lastErr, host, port);
 }
 
 async function openConnection() {

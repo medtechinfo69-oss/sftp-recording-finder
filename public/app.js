@@ -839,7 +839,11 @@
     }
 
     els.emptyState.classList.add('hidden');
-    els.resultsMeta.textContent = t('showing', { from: 1, to: count, total });
+    if (state.mode === 'import') {
+      els.resultsMeta.textContent = '';
+    } else {
+      els.resultsMeta.textContent = t('showing', { from: 1, to: count, total });
+    }
 
     const rows = state.items.map((item) => {
       const checked = state.selected.has(item.filename);

@@ -8,7 +8,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const archiver = require('archiver');
-const { ensureIndex, openConnection, assertSafeFilename } = require('./sftpService');
+const { ensureIndex, buildRecordingIndex, openConnection, assertSafeFilename, liveScanForFilenames } = require('./sftpService');
 const { parseRecordingFilename } = require('./recordingParser');
 
 const EXPORT_DIR = process.env.VERCEL === '1'
@@ -102,8 +102,18 @@ async function runExport(job, filenames) {
   job.zipPath = zipPath;
 
   // Resolve all remote paths from the index (O(1) each, no per-file SFTP).
-  const idx = await ensureIndex();
+  // If the index is empty (e.g. first run or a failed build), force a fresh
+  // rebuild so the export has the most complete data possible.
+  let idx = await ensureIndex();
+  if (!idx || !idx.byFilename || idx.recordings.length === 0) {
+    try {
+      idx = await buildRecordingIndex({ force: true });
+    } catch (err) {
+      console.error('[export] forced index rebuild failed:', err.message);
+    }
+  }
   const resolved = []; // { name, remotePath, parsed }
+  const missing = [];
   for (const name of filenames) {
     try {
       assertSafeFilename(name);
@@ -113,14 +123,41 @@ async function runExport(job, filenames) {
       job.processed++;
       continue;
     }
-    const rec = idx.byFilename.get(name);
+    const rec = idx && idx.byFilename ? idx.byFilename.get(name) : null;
     if (!rec || !rec.remotePath) {
-      job.failed++;
-      job.failedFiles.push({ name, error: 'Not found in index' });
-      job.processed++;
+      missing.push(name);
       continue;
     }
     resolved.push({ name, remotePath: rec.remotePath, parsed: rec });
+  }
+
+  // "Try all options": for files missing from the index, do a live SFTP scan
+  // to find them. This ensures the export includes every file even when the
+  // index is partial or stale.
+  if (missing.length > 0) {
+    console.log(`[export] ${missing.length} file(s) missing from index, running live scan`);
+    try {
+      // Scan once for each unique missing filename across all roots.
+      const foundPaths = await liveScanForFilenames(missing);
+      for (const name of missing) {
+        const remotePath = foundPaths.get(name);
+        if (remotePath) {
+          const rec = idx && idx.byFilename ? idx.byFilename.get(name) : parseRecordingFilename(name);
+          resolved.push({ name, remotePath, parsed: rec || parseRecordingFilename(name) });
+        } else {
+          job.failed++;
+          job.failedFiles.push({ name, error: 'Not found on SFTP server' });
+          job.processed++;
+        }
+      }
+    } catch (err) {
+      console.error('[export] live scan for missing files failed:', err.message);
+      for (const name of missing) {
+        job.failed++;
+        job.failedFiles.push({ name, error: 'Not found in index' });
+        job.processed++;
+      }
+    }
   }
 
   const archive = archiver('zip', { zlib: { level: 6 } });

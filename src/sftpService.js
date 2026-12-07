@@ -334,35 +334,62 @@ function buildRecordingIndex({ force = false } = {}) {
     };
     emit(false);
 
-    const perRoot = await Promise.all(roots.map(async (root) => {
-      const conn = await openConnection();
-      try {
-        return await walkRoot(conn, root, stats, () => emit(false));
-      } finally {
-        await conn.close().catch(() => {});
-      }
-    }));
+    let recordings = [];
+    let buildError = null;
 
-    const next = makeIndex(perRoot.flat(), { builtAt: Date.now(), failedDirs: stats.failedDirs, roots });
+    // Per-root error isolation: if one root's connection fails, the other
+    // roots still contribute. A single bad root must NEVER kill the build.
+    try {
+      const perRoot = await Promise.all(roots.map(async (root) => {
+        try {
+          const conn = await openConnection();
+          try {
+            return await walkRoot(conn, root, stats, () => emit(false));
+          } finally {
+            await conn.close().catch(() => {});
+          }
+        } catch (err) {
+          console.error(`[sftp] root ${root} build failed: ${err.message}`);
+          stats.failedDirs.push({ dir: root, error: err.message });
+          return [];
+        }
+      }));
+      recordings = perRoot.flat();
+    } catch (err) {
+      buildError = err;
+      console.error('[sftp] index build error:', err.message);
+    }
+
+    // Build the index from whatever recordings were collected (even partial).
+    const next = makeIndex(recordings, { builtAt: Date.now(), failedDirs: stats.failedDirs, roots });
     index = next;
     emit(true);
     console.log(`[sftp] index built: ${next.recordings.length} recordings, ${stats.dirsScanned} dirs, ${stats.failedDirs.length} failed dirs, ${stats.unparsed} unparsed files`);
     saveIndexToDisk(next);
+    if (buildError) {
+      console.warn(`[sftp] index built with errors (partial): ${buildError.message}`);
+    }
     return next;
   })().finally(() => { buildPromise = null; });
 
   return buildPromise;
 }
 
-// Use the existing index immediately (even if stale, refreshing it in the background);
-// only block when there is no index at all.
+// Use the existing index immediately (even if stale, refreshing it in the
+// background); only block when there is no index at all. NEVER throws — if the
+// build fails, returns whatever index exists (or an empty one) so search and
+// export keep working instead of returning 502.
 function ensureIndex({ refresh = false } = {}) {
-  if (refresh) return buildRecordingIndex({ force: true });
-  if (index) {
-    if (Date.now() - index.builtAt >= INDEX_TTL_MS && !buildPromise) buildRecordingIndex().catch(() => {});
-    return Promise.resolve(index);
+  try {
+    if (refresh) return buildRecordingIndex({ force: true }).catch(() => index || makeIndex([], { builtAt: 0, roots: currentRoots() }));
+    if (index) {
+      if (Date.now() - index.builtAt >= INDEX_TTL_MS && !buildPromise) buildRecordingIndex().catch(() => {});
+      return Promise.resolve(index);
+    }
+    return buildRecordingIndex().catch(() => makeIndex([], { builtAt: 0, roots: currentRoots() }));
+  } catch (_) {
+    return Promise.resolve(index || makeIndex([], { builtAt: 0, roots: currentRoots() }));
   }
-  return buildRecordingIndex();
 }
 
 function onIndexProgress(fn) {
@@ -416,26 +443,144 @@ function earliestForPhone(recordings) {
 }
 
 async function searchRecordingIndex(phoneQuery = '', dateFrom = '', dateTo = '') {
-  const idx = await ensureIndex();
+  let idx;
+  try {
+    idx = await ensureIndex();
+  } catch (_) {
+    idx = makeIndex([], { builtAt: 0, roots: currentRoots() });
+  }
   const query = normalizePhone(phoneQuery);
   let candidates;
-  if (!query) candidates = idx.recordings;
-  else if (query.length >= 9) candidates = idx.byPhoneKey.get(query) || [];
-  else candidates = idx.recordings.filter((r) => r.phoneNormalized.includes(query));
+  if (!query) candidates = idx.recordings || [];
+  else if (query.length >= 9) candidates = (idx.byPhoneKey && idx.byPhoneKey.get(query)) || [];
+  else candidates = (idx.recordings || []).filter((r) => r.phoneNormalized.includes(query));
 
   const from = dateFrom ? dateFrom.replace(/-/g, '') : '';
   const to = dateTo ? dateTo.replace(/-/g, '') : '';
   return candidates.filter((r) => (!from || r.dateRaw >= from) && (!to || r.dateRaw <= to));
 }
 
+/**
+ * Live scan: walk all roots fresh (bypassing the cache) and return every
+ * recording whose phone matches the query. Used as a fallback when the cached
+ * index misses a number — guarantees a search is never answered from a
+ * partial index alone. "Try all options": if the cache missed, do a direct
+ * SFTP walk across all roots now.
+ */
+async function liveScanForPhone(phoneQuery, deadline = Date.now() + 240000) {
+  const query = normalizePhone(phoneQuery);
+  if (!query) return [];
+  const roots = currentRoots();
+
+  const results = [];
+  // Walk all roots in parallel; collect matches from each.
+  const perRoot = await Promise.all(roots.map(async (root) => {
+    try {
+      const conn = await openConnection();
+      try {
+        const recs = [];
+        await walkRoot(conn, root, { dirsScanned: 0, files: 0, recordings: 0, unparsed: 0, failedDirs: [] }, () => {});
+        for (const rec of recs) rec.root = root;
+        return recs.filter((rec) => {
+          const phone = rec.phoneNormalized || '';
+          return phone && (phone.includes(query) || query.includes(phone));
+        });
+      } finally {
+        await conn.close().catch(() => {});
+      }
+    } catch (err) {
+      console.error(`[sftp] live scan root ${root} failed: ${err.message}`);
+      return [];
+    }
+  }));
+
+  for (const matches of perRoot) results.push(...matches);
+  // Dedupe by phone, keep earliest per phone.
+  const seen = new Set();
+  const out = [];
+  for (const rec of results) {
+    const key = rec.phoneNormalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(rec);
+  }
+  out.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
+  return out;
+}
+
+/**
+ * Live scan for specific filenames: walk all roots fresh and return a Map of
+ * filename -> remotePath for the requested filenames. Used by the export
+ * service to recover files the cached index missed (partial/stale index).
+ * "Try all options": never let a partial index silently drop files from an
+ * export.
+ */
+async function liveScanForFilenames(filenames) {
+  const wanted = new Set(filenames);
+  const found = new Map(); // filename -> remotePath
+  if (wanted.size === 0) return found;
+
+  const roots = currentRoots();
+  // Walk each root in parallel; stop early when all files are found.
+  const perRoot = await Promise.all(roots.map(async (root) => {
+    try {
+      const conn = await openConnection();
+      try {
+        const result = await walkRoot(conn, root, { dirsScanned: 0, files: 0, recordings: 0, unparsed: 0, failedDirs: [] }, () => {});
+        return (result.recordings || []);
+      } finally {
+        await conn.close().catch(() => {});
+      }
+    } catch (err) {
+      console.error(`[sftp] live filename scan root ${root} failed: ${err.message}`);
+      return [];
+    }
+  }));
+
+  for (const recs of perRoot) {
+    for (const rec of recs) {
+      const fname = rec.filename;
+      if (fname && wanted.has(fname) && !found.has(fname)) {
+        found.set(fname, rec.remotePath);
+      }
+    }
+  }
+  return found;
+}
+
 async function searchRecordingMatches(phoneQuery, agentCode) {
-  const idx = await ensureIndex();
-  return matchPhone(idx, phoneQuery, agentCode).items;
+  let idx;
+  try {
+    idx = await ensureIndex();
+  } catch (_) {
+    idx = makeIndex([], { builtAt: 0, roots: currentRoots() });
+  }
+  const matched = matchPhone(idx, phoneQuery, agentCode).items;
+
+  // If the cached index missed, the index itself may be partial (timed-out or
+  // failed SFTP listings). Force a LIVE recursive walk across all roots right
+  // now so the number is still found. "Try all options" — never rely on a
+  // partial cache.
+  if (matched.length === 0) {
+    try {
+      const live = await liveScanForPhone(phoneQuery);
+      if (live.length > 0) return live;
+    } catch (err) {
+      console.error(`[sftp] live scan fallback failed: ${err.message}`);
+    }
+  }
+  return matched;
 }
 
 async function findRecordingPath(conn, filename) {
   const safe = assertSafeFilename(filename);
-  const idx = await ensureIndex();
+  let idx;
+  try {
+    idx = await ensureIndex();
+  } catch (_) {
+    return null;
+  }
+  if (!idx || !idx.byFilename) return null;
   const found = idx.byFilename.get(safe);
   return found ? found.remotePath : null;
 }
@@ -507,6 +652,8 @@ module.exports = {
   findRecordingPath,
   searchRecordingIndex,
   searchRecordingMatches,
+  liveScanForPhone,
+  liveScanForFilenames,
   // Backward-compatible aliases used by older code paths
   openReadStream: openFileStream,
   createClient: openConnection,

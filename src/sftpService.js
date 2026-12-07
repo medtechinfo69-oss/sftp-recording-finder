@@ -70,7 +70,10 @@ function tcpPrecheck(host, port, timeoutMs) {
   });
 }
 
-async function loadPrivateKey() {
+// NOTE: must be synchronous. `fs.readFileSync` is sync, and the call site
+// uses `const privateKey = loadPrivateKey()` (no await). Making it async
+// would pass a Promise to options.privateKey and break SSH auth.
+function loadPrivateKey() {
   if (config.sftp.privateKeyContent) {
     return config.sftp.privateKeyContent;
   }
@@ -478,8 +481,8 @@ async function liveScanForPhone(phoneQuery, deadline = Date.now() + 240000) {
     try {
       const conn = await openConnection();
       try {
-        const recs = [];
-        await walkRoot(conn, root, { dirsScanned: 0, files: 0, recordings: 0, unparsed: 0, failedDirs: [] }, () => {});
+        // walkRoot returns the array of recordings directly.
+        const recs = await walkRoot(conn, root, { dirsScanned: 0, files: 0, recordings: 0, unparsed: 0, failedDirs: [] }, () => {});
         for (const rec of recs) rec.root = root;
         return recs.filter((rec) => {
           const phone = rec.phoneNormalized || '';
@@ -523,14 +526,15 @@ async function liveScanForFilenames(filenames) {
   const roots = currentRoots();
   // Walk each root in parallel; stop early when all files are found.
   const perRoot = await Promise.all(roots.map(async (root) => {
-    try {
-      const conn = await openConnection();
       try {
-        const result = await walkRoot(conn, root, { dirsScanned: 0, files: 0, recordings: 0, unparsed: 0, failedDirs: [] }, () => {});
-        return (result.recordings || []);
-      } finally {
-        await conn.close().catch(() => {});
-      }
+        const conn = await openConnection();
+        try {
+          // walkRoot returns the array of recordings directly.
+          const recs = await walkRoot(conn, root, { dirsScanned: 0, files: 0, recordings: 0, unparsed: 0, failedDirs: [] }, () => {});
+          return recs;
+        } finally {
+          await conn.close().catch(() => {});
+        }
     } catch (err) {
       console.error(`[sftp] live filename scan root ${root} failed: ${err.message}`);
       return [];

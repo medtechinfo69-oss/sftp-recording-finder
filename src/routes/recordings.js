@@ -1,6 +1,6 @@
 const crypto = require('crypto');
+const fs = require('fs');
 const express = require('express');
-const archiver = require('archiver');
 const multer = require('multer');
 const ExcelJS = require('exceljs');
 const config = require('../config');
@@ -568,13 +568,10 @@ router.get('/download/:filename', requireAuth, async (req, res) => {
   }
 });
 
-// POST /api/download-zip - multiple files as a single ZIP, streamed.
-router.post('/download-zip', requireAuth, async (req, res) => {
-  const user = req.sessionUser;
-  const ip = req.ip;
-  let conn;
-  let archive;
-
+// POST /api/export-zip - start a ZIP export job (async, returns jobId).
+// The ZIP is built to a temp file on disk with parallel SFTP downloads;
+// the client polls /api/export-zip/:jobId for progress, then downloads.
+router.post('/export-zip', requireAuth, async (req, res) => {
   try {
     let raw = req.body && req.body.filenames;
     let filenames = [];
@@ -592,135 +589,117 @@ router.post('/download-zip', requireAuth, async (req, res) => {
     if (filenames.length === 0) {
       return res.status(400).json({ error: 'No files selected' });
     }
-    if (filenames.length > 100) {
-      return res.status(400).json({ error: 'Export lot too large. Maximum 100 files per ZIP.' });
+    if (filenames.length > 200) {
+      return res.status(400).json({ error: 'Export lot too large. Maximum 200 files per ZIP.' });
     }
 
+    // Dedupe + validate filenames up front so the job only gets safe names.
     const safeNames = [];
     const seen = new Set();
     for (const name of filenames) {
-      const safe = assertSafeFilename(name);
-      if (!seen.has(safe)) { seen.add(safe); safeNames.push(safe); }
+      try {
+        const safe = assertSafeFilename(name);
+        if (!seen.has(safe)) { seen.add(safe); safeNames.push(safe); }
+      } catch (_) { /* skip invalid */ }
+    }
+    if (safeNames.length === 0) {
+      return res.status(400).json({ error: 'No valid files selected' });
     }
 
-    const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
-    const parsedInfos = safeNames.map((n) => ({ name: n, parsed: parseRecordingFilename(n) }));
-    const years = new Set(parsedInfos.map((p) => p.parsed && p.parsed.dateRaw ? p.parsed.dateRaw.slice(0, 4) : null).filter(Boolean));
-    const spansMultipleYears = years.size > 1;
+    const { createJob } = require('../exportService');
+    const job = createJob(safeNames);
 
-    function zipEntryPath(info) {
-      const p = info.parsed;
-      if (!p || !p.dateRaw) {
-        return `Unknown/Unknown/Unknown/${info.name}`;
-      }
-      const year = p.dateRaw.slice(0, 4);
-      const monthIdx = Math.max(0, Math.min(11, parseInt(p.dateRaw.slice(4, 6), 10) - 1));
-      const monthName = MONTH_NAMES[monthIdx] || 'Unknown';
-      const monthFolder = spansMultipleYears ? `${year}-${String(monthIdx + 1).padStart(2, '0')} ${monthName}` : monthName;
-      const agentFolder = String(p.field1 || 'Unknown').trim() || 'Unknown';
-      const dateFolder = p.dateRaw; // YYYYMMDD, as in filename
-      return `${monthFolder}/${agentFolder}/${dateFolder}/${info.name}`;
+    res.json({
+      jobId: job.id,
+      total: job.total,
+      status: job.status,
+    });
+  } catch (err) {
+    console.error('[export-zip] start error:', err.message);
+    res.status(502).json({ error: publicErrorMessage(err, 'Failed to start ZIP export') });
+  }
+});
+
+// GET /api/export-zip/:jobId - poll export progress.
+router.get('/export-zip/:jobId', requireAuth, async (req, res) => {
+  try {
+    const { getJob } = require('../exportService');
+    const job = getJob(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Export job not found' });
+
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      percent: job.percent,
+      processed: job.processed,
+      total: job.total,
+      failed: job.failed,
+      eta: job.eta,
+      error: job.error,
+      zipName: job.zipName,
+      zipSize: job.zipSize,
+      failedFiles: job.failedFiles,
+    });
+  } catch (err) {
+    console.error('[export-zip status] error:', err.message);
+    res.status(502).json({ error: 'Failed to get export progress' });
+  }
+});
+
+// GET /api/export-zip/:jobId/download - stream the completed ZIP, then delete it.
+router.get('/export-zip/:jobId/download', requireAuth, async (req, res) => {
+  const user = req.sessionUser;
+  const ip = req.ip;
+  try {
+    const { getJob, pruneJobs } = require('../exportService');
+    const job = getJob(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Export job not found' });
+    if (job.status !== 'done') {
+      return res.status(409).json({ error: 'Export not ready', status: job.status, percent: job.percent });
     }
+    if (!job.zipPath) return res.status(404).json({ error: 'ZIP file missing' });
 
-    conn = await openConnection();
-
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const zipName = `recordings-${timestamp}.zip`;
+    const stat = fs.statSync(job.zipPath);
+    const filename = job.zipName || `recordings-${Date.now()}.zip`;
 
     res.set({
       'Content-Type': 'application/zip',
-      'Content-Disposition': `attachment; filename="${zipName}"`,
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Content-Length': stat.size,
       'Cache-Control': 'private, no-store',
     });
 
-    archive = archiver('zip', { zlib: { level: 6 } });
-    const failed = [];
+    const stream = fs.createReadStream(job.zipPath);
     let logged = false;
     const done = (status, details) => {
       if (logged) return;
       logged = true;
-      logDownload({ user, ip, files: safeNames, status, details });
+      logDownload({ user, ip, files: [], status, details });
     };
 
-    archive.on('warning', (err) => { console.warn('[zip] warning:', err.message); });
-    archive.on('error', (err) => {
-      console.error('[zip] archive error:', err.message);
-      if (conn) { conn.close().catch(() => {}); conn = null; }
+    stream.on('error', (err) => {
+      console.error('[export download] stream error:', err.message);
       done('error', err.message);
       if (!res.headersSent) res.status(500).end();
       else res.destroy();
     });
-
+    stream.on('end', () => {
+      // Remove the temp ZIP after a successful download.
+      try { fs.unlinkSync(job.zipPath); } catch (_) {}
+      job.zipPath = null;
+      done('ok', `zip download; ${job.processed} files`);
+    });
     res.on('close', () => {
       if (!res.writableEnded) {
-        try { archive.abort(); } catch (_) {}
-        if (conn) { conn.close().catch(() => {}); conn = null; }
+        try { stream.destroy(); } catch (_) {}
         done('aborted', 'client disconnected');
       }
     });
-
-    archive.pipe(res);
-
-    archive.on('end', () => {
-      if (conn) { conn.close().catch(() => {}); conn = null; }
-    });
-
-    const infoByName = new Map(parsedInfos.map((i) => [i.name, i]));
-
-    // Append each file and AWAIT the stream completion before finalizing.
-    // archiver.append(stream) returns immediately; without waiting for the
-    // stream's 'end'/'close'/'error', archive.finalize() runs while reads are
-    // still in flight, producing a truncated/corrupt ZIP. We resolve a promise
-    // once each appended stream has fully flowed (or errored).
-    const appendOne = (name) => new Promise((resolve) => {
-      const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
-      const entryPath = zipEntryPath(info);
-      (async () => {
-        try {
-          const remotePath = await findRecordingPath(conn, name);
-          if (!remotePath) throw new Error('Recording not found');
-          await conn.stat(remotePath);
-          const s = await conn.createReadStream(remotePath);
-          const streamDone = new Promise((res) => {
-            let settled = false;
-            const finish = () => { if (!settled) { settled = true; res(); } };
-            s.on('end', finish);
-            s.on('close', finish);
-            s.on('error', (e) => {
-              console.error(`[zip] stream error for ${name}:`, e.message);
-              finish();
-            });
-          });
-          archive.append(s, { name: entryPath });
-          await streamDone;
-        } catch (err) {
-          console.error(`[zip] failed to add ${name}:`, err.message);
-          failed.push({ name, error: err.message });
-          const errPath = entryPath.replace(/[^/]+$/, `${name}.ERROR.txt`);
-          archive.append(`Failed to include ${name}: ${err.message}\n`, { name: errPath });
-        }
-        resolve();
-      })();
-    });
-
-    for (let i = 0; i < safeNames.length; i += 16) {
-      await Promise.all(safeNames.slice(i, i + 16).map(appendOne));
-    }
-
-    if (failed.length > 0) {
-      archive.append(JSON.stringify({ failed }, null, 2), { name: 'download-errors.json' });
-    }
-
-    await archive.finalize();
-    if (conn) { conn.close().catch(() => {}); conn = null; }
-    done(failed.length > 0 ? 'partial' : 'ok', failed.length > 0 ? `partial; failed=${failed.length}` : 'zip download');
+    stream.pipe(res);
   } catch (err) {
-    if (conn) conn.close().catch(() => {});
-    console.error('[zip] failed:', err.message);
-    logDownload({ user, ip, files: [], status: 'error', details: err.message });
+    console.error('[export download] failed:', err.message);
     if (!res.headersSent) {
-      const status = /Invalid filename/i.test(err.message) ? 400 : 502;
-      res.status(status).json({ error: status === 400 ? err.message : publicErrorMessage(err, 'ZIP download failed') });
+      res.status(502).json({ error: publicErrorMessage(err, 'ZIP download failed') });
     }
   }
 });

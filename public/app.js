@@ -67,6 +67,13 @@
       loadError: 'Impossible de charger les enregistrements.',
       downloadError: 'Échec du téléchargement.',
       zipError: 'Échec de la création du ZIP.',
+      exportStarting: "Démarrage de l'export ZIP…",
+      exportProgress: "Export ZIP : {processed}/{total} ({percent}%)",
+      exportProcessing: "Téléchargement de l'enregistrement {processed}/{total}…",
+      exportEta: "Envi {eta}s restants",
+      exportDone: 'Export ZIP terminé. Téléchargement…',
+      exportFailed: "Échec de l'export ZIP.",
+      exportNotReady: "L'export n'est pas encore prêt.",
       sessionExpired: 'Session expirée. Veuillez vous reconnecter.',
       previewError: 'Aperçu indisponible',
       loading: 'Chargement des enregistrements…',
@@ -135,6 +142,13 @@
       loadError: 'Failed to load recordings.',
       downloadError: 'Download failed.',
       zipError: 'Failed to create ZIP.',
+      exportStarting: 'Starting ZIP export…',
+      exportProgress: 'ZIP export: {processed}/{total} ({percent}%)',
+      exportProcessing: 'Downloading recording {processed}/{total}…',
+      exportEta: '~{eta}s remaining',
+      exportDone: 'ZIP export complete. Downloading…',
+      exportFailed: 'ZIP export failed.',
+      exportNotReady: 'Export is not ready yet.',
       sessionExpired: 'Session expired. Please sign in again.',
       previewError: 'Preview unavailable',
       loading: 'Loading recordings…',
@@ -690,42 +704,52 @@
       return;
     }
 
-    showStatus(t('preparingZip'));
+    // Start an async ZIP export job, then poll for real-time progress.
+    showStatus(t('exportStarting'), 0);
     els.downloadSelectedBtn.disabled = true;
-    els.downloadSelectedBtn.textContent = t('preparingZip');
+    els.downloadSelectedBtn.textContent = t('exportStarting');
     try {
-      const batchSize = 100;
-      for (let batchStart = 0; batchStart < files.length; batchStart += batchSize) {
-        const batch = files.slice(batchStart, batchStart + batchSize);
-        const percent = Math.round(((batchStart + batch.length) / files.length) * 100);
-        showStatus(t('preparingZip'), percent);
-
-        const res = await fetch('/api/download-zip', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filenames: batch }),
-        });
-
-        if (!res.ok) {
-          let msg = t('zipError');
-          try {
-            const data = await res.json();
-            if (data && data.error) msg = data.error;
-          } catch (_) {}
-          throw new Error(msg);
-        }
-
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `recordings-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+      const startRes = await fetch('/api/export-zip', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filenames: files }),
+      });
+      if (!startRes.ok) {
+        let msg = t('zipError');
+        try {
+          const data = await startRes.json();
+          if (data && data.error) msg = data.error;
+        } catch (_) {}
+        throw new Error(msg);
       }
+      const { jobId } = await startRes.json();
+
+      // Poll progress until done or error.
+      let p;
+      do {
+        const progressRes = await fetch(`/api/export-zip/${jobId}`, {
+          credentials: 'same-origin',
+        });
+        if (!progressRes.ok) throw new Error(t('zipError'));
+        p = await progressRes.json();
+        showStatus(t('exportProcessing', { processed: p.processed, total: p.total }), p.percent);
+        if (p.status === 'error') {
+          throw new Error(p.error || t('exportFailed'));
+        }
+        if (p.status !== 'done') {
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      } while (p.status !== 'done' && p.status !== 'error');
+
+      // Trigger the download of the completed ZIP.
+      const a = document.createElement('a');
+      a.href = `/api/export-zip/${jobId}/download`;
+      a.download = `recordings-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showStatus(t('exportDone'), 100);
     } catch (err) {
       console.error(err);
       showError(err.message || t('zipError'));

@@ -760,29 +760,38 @@
     els.downloadSelectedBtn.disabled = true;
     els.downloadSelectedBtn.textContent = t('preparingZip');
     try {
-      const batchSize = 100;
-      for (let batchStart = 0; batchStart < files.length; batchStart += batchSize) {
-        const batch = files.slice(batchStart, batchStart + batchSize);
-        const percent = Math.round(((batchStart + batch.length) / files.length) * 100);
-        showStatus(t('preparingZip'), percent);
+      const response = await fetch('/api/download-zip-file', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/zip',
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({ filenames: files }),
+      });
 
-        const form = document.createElement('form');
-        form.method = 'POST';
-        form.action = '/api/download-zip-file';
-        form.target = '_blank';
-        form.enctype = 'application/x-www-form-urlencoded';
-
-        const field = document.createElement('input');
-        field.type = 'hidden';
-        field.name = 'filenames';
-        field.value = JSON.stringify(batch);
-        form.appendChild(field);
-        document.body.appendChild(form);
-        form.submit();
-        form.remove();
-
-        await new Promise((resolve) => setTimeout(resolve, 800));
+      if (!response.ok) {
+        let message = t('zipError');
+        try {
+          const error = await response.json();
+          if (error.error) message = error.error;
+        } catch (_) {}
+        throw new Error(message);
       }
+
+      const blob = await response.blob();
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+      const plainMatch = disposition.match(/(?:^|;)\s*filename="([^"]+)"/i);
+      const filename = utfMatch ? decodeURIComponent(utfMatch[1]) : (plainMatch ? plainMatch[1] : 'recordings.zip');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch (err) {
       console.error(err);
       showError(err.message || t('zipError'));

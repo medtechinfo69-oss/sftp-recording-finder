@@ -697,23 +697,29 @@ router.post(['/download-zip-file', '/download-zip'], requireAuth, async (req, re
     });
 
     const infoByName = new Map(parsedInfos.map((i) => [i.name, i]));
-    for (let i = 0; i < safeNames.length; i += 16) {
-      await Promise.all(safeNames.slice(i, i + 16).map(async (name) => {
-        const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
-        const entryPath = zipEntryPath(info);
-        try {
-          const remotePath = await findRecordingPath(conn, name);
-          if (!remotePath) throw new Error('Recording not found');
-          await conn.stat(remotePath);
-          const s = await conn.createReadStream(remotePath);
+    for (const name of safeNames) {
+      const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
+      const entryPath = zipEntryPath(info);
+      let s;
+      try {
+        const remotePath = await findRecordingPath(conn, name);
+        if (!remotePath) throw new Error('Recording not found');
+        await conn.stat(remotePath);
+        s = await conn.createReadStream(remotePath);
+        await new Promise((resolve, reject) => {
+          s.once('error', reject);
+          s.once('end', resolve);
           archive.append(s, { name: entryPath });
-        } catch (err) {
-          console.error(`[zip] failed to add ${name}:`, err.message);
-          failed.push({ name, error: err.message });
-          const errPath = entryPath.replace(/[^/]+$/, `${name}.ERROR.txt`);
-          archive.append(`Failed to include ${name}: ${err.message}\n`, { name: errPath });
+        });
+      } catch (err) {
+        console.error(`[zip] failed to add ${name}:`, err.message);
+        failed.push({ name, error: err.message });
+        if (s && typeof s.destroy === 'function') {
+          try { s.destroy(); } catch (_) {}
         }
-      }));
+        const errPath = entryPath.replace(/[^/]+$/, `${name}.ERROR.txt`);
+        archive.append(`Failed to include ${name}: ${err.message}\n`, { name: errPath });
+      }
     }
 
     if (failed.length > 0) {

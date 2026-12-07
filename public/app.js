@@ -70,6 +70,8 @@
       sessionExpired: 'Session expirée. Veuillez vous reconnecter.',
       previewError: 'Aperçu indisponible',
       loading: 'Chargement des enregistrements…',
+      loadMore: 'Afficher plus',
+      selectingAll: 'Sélection en cours…',
     },
     en: {
       appSubtitle: 'Search and download call recordings',
@@ -138,6 +140,8 @@
       sessionExpired: 'Session expired. Please sign in again.',
       previewError: 'Preview unavailable',
       loading: 'Loading recordings…',
+      loadMore: 'Load more',
+      selectingAll: 'Selecting…',
     },
   };
 
@@ -159,7 +163,10 @@
     dateMode: 'range', // 'range' | 'single'
     singleDate: '',
     importMeta: null,
+    hasMore: false,
+    loadingMore: false,
   };
+  const PAGE_SIZE = 200;
 
   // --- DOM ---
   const $ = (id) => document.getElementById(id);
@@ -180,6 +187,7 @@
     deselectAllBtn: $('deselectAllBtn'), downloadSelectedBtn: $('downloadSelectedBtn'), exportMissingBtn: $('exportMissingBtn'),
     statusBar: $('statusBar'), statusText: $('statusText'), statusProgress: $('statusProgress'), errorBar: $('errorBar'),
     emptyState: $('emptyState'), emptyStateText: $('emptyStateText'),
+    loadMoreBtn: $('loadMoreBtn'),
   };
 
   function t(key, vars = {}) {
@@ -454,18 +462,19 @@
         els.importMeta.classList.remove('hidden');
         els.exportMissingBtn.classList.remove('hidden');
       } else {
-        const params = new URLSearchParams();
-        if (state.searchParams.phone) params.set('phone', state.searchParams.phone);
-        params.set('limit', 'all');
-        params.set('offset', '0');
-        params.set('sort', 'timestamp');
-        params.set('order', 'desc');
-        data = await apiJson('/api/recordings?' + params.toString());
+        data = await apiJson('/api/recordings?' + searchQuery({ offset: 0, limit: PAGE_SIZE }).toString());
       }
-      state.allItems = Array.isArray(data.items) ? data.items : [];
       state.hasSearched = true;
       state.offset = 0;
-      applyClientView();
+      if (state.mode === 'import') {
+        state.allItems = Array.isArray(data.items) ? data.items : [];
+        applyClientView();
+      } else {
+        state.allItems = [];
+        state.items = Array.isArray(data.items) ? data.items : [];
+        state.total = data.total || 0;
+        state.hasMore = !!data.hasMore;
+      }
     } catch (err) {
       console.error(err);
       state.allItems = [];
@@ -478,10 +487,51 @@
       els.searchBtn.disabled = false;
       els.searchBtn.textContent = t('search');
       clearStatus();
-      if (state.hasSearched || state.allItems.length > 0) applyClientView();
+      if (state.mode === 'import' && state.allItems.length > 0) applyClientView();
       else renderResults();
     }
   }
+
+  function searchQuery({ offset, limit } = {}) {
+    const params = new URLSearchParams();
+    const { from, to } = getActiveDateFilter();
+    if (state.searchParams.phone) params.set('phone', state.searchParams.phone);
+    if (from) params.set('dateFrom', from);
+    if (to) params.set('dateTo', to);
+    params.set('sort', state.sort);
+    params.set('order', state.order);
+    if (offset != null) params.set('offset', String(offset));
+    if (limit != null) params.set('limit', String(limit));
+    return params;
+  }
+
+  // Search mode is paginated on the server; import mode filters its bounded result set locally.
+  function refreshView() {
+    if (state.mode === 'search' && state.hasSearched) loadRecordings();
+    else if (state.hasSearched || state.allItems.length > 0) applyClientView();
+    else renderResults();
+  }
+
+  async function loadMore() {
+    if (state.mode !== 'search' || !state.hasMore || state.loadingMore) return;
+    state.loadingMore = true;
+    els.loadMoreBtn.disabled = true;
+    els.loadMoreBtn.textContent = t('loading');
+    try {
+      const data = await apiJson('/api/recordings?' + searchQuery({ offset: state.items.length, limit: PAGE_SIZE }).toString());
+      state.items = state.items.concat(Array.isArray(data.items) ? data.items : []);
+      state.total = data.total || state.total;
+      state.hasMore = !!data.hasMore;
+    } catch (err) {
+      console.error(err);
+      showError(err.message || t('loadError'));
+    } finally {
+      state.loadingMore = false;
+      els.loadMoreBtn.disabled = false;
+      renderResults();
+    }
+  }
+  els.loadMoreBtn.addEventListener('click', loadMore);
 
   els.searchForm.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -525,13 +575,12 @@
     state.dateMode = els.dateMode.value === 'single' ? 'single' : 'range';
     syncDateModeUI();
     state.offset = 0;
-    if (state.hasSearched || state.allItems.length > 0) applyClientView();
-    else renderResults();
+    refreshView();
   });
 
   function onDateFilterChange() {
     state.offset = 0;
-    if (state.hasSearched || state.allItems.length > 0) applyClientView();
+    if (state.hasSearched || state.allItems.length > 0) refreshView();
   }
   els.dateFrom.addEventListener('change', onDateFilterChange);
   els.dateTo.addEventListener('change', onDateFilterChange);
@@ -607,8 +656,7 @@
         state.order = sortKey === 'timestamp' ? 'desc' : 'asc';
       }
       state.offset = 0;
-      if (state.allItems.length > 0 || state.hasSearched) applyClientView();
-      else renderResults();
+      refreshView();
     });
   });
 
@@ -654,8 +702,25 @@
     renderResults();
   });
 
-  els.selectAllBtn.addEventListener('click', () => {
-    for (const item of state.items) state.selected.add(item.filename);
+  els.selectAllBtn.addEventListener('click', async () => {
+    // In search mode only one page is loaded, so fetch every matching filename from the server.
+    if (state.mode === 'search' && state.hasMore) {
+      clearError();
+      els.selectAllBtn.disabled = true;
+      els.selectAllBtn.textContent = t('selectingAll');
+      try {
+        const data = await apiJson('/api/recordings/filenames?' + searchQuery().toString());
+        for (const name of data.filenames || []) state.selected.add(name);
+      } catch (err) {
+        console.error(err);
+        showError(err.message || t('loadError'));
+      } finally {
+        els.selectAllBtn.disabled = false;
+        els.selectAllBtn.textContent = t('selectAll');
+      }
+    } else {
+      for (const item of state.items) state.selected.add(item.filename);
+    }
     renderResults();
   });
 
@@ -701,7 +766,6 @@
         const percent = Math.round(((batchStart + batch.length) / files.length) * 100);
         showStatus(t('preparingZip'), percent);
 
-<<<<<<< HEAD
         const form = document.createElement('form');
         form.method = 'POST';
         form.action = '/api/download-zip-file';
@@ -717,34 +781,7 @@
         form.submit();
         form.remove();
 
-        await new Promise((resolve) => setTimeout(resolve, 2500));
-=======
-        const res = await fetch('/api/download-zip', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filenames: batch }),
-        });
-
-        if (!res.ok) {
-          let msg = t('zipError');
-          try {
-            const data = await res.json();
-            if (data && data.error) msg = data.error;
-          } catch (_) {}
-          throw new Error(msg);
-        }
-
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `recordings-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
->>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
+        await new Promise((resolve) => setTimeout(resolve, 800));
       }
     } catch (err) {
       console.error(err);
@@ -765,6 +802,9 @@
 
     const total = state.total;
     const count = state.items.length;
+    const showLoadMore = state.mode === 'search' && state.hasMore && !state.loading;
+    els.loadMoreBtn.classList.toggle('hidden', !showLoadMore);
+    if (showLoadMore && !state.loadingMore) els.loadMoreBtn.textContent = t('loadMore');
 
     if (!state.hasSearched && !state.loading) {
       els.resultsMeta.textContent = '';

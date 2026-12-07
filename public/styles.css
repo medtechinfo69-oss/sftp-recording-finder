@@ -345,3 +345,6 @@ button, input, select { font: inherit; }
   .field-wide, .search-actions { grid-column: span 1; }
   .btn-row .btn { flex: 1; }
 }
+
+.load-more-row { justify-content: center; padding: 16px 0; }
+.load-more-row:has(.hidden:only-child) { padding: 0; }

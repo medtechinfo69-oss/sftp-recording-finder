@@ -22,15 +22,18 @@ const jobs = new Map(); // jobId -> job state
 
 const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 
+let spansMultipleYears = false;
+
 function zipEntryPath(rec, filename) {
   const p = rec || parseRecordingFilename(filename);
   if (!p || !p.dateRaw) return `Unknown/Unknown/Unknown/${filename}`;
   const year = p.dateRaw.slice(0, 4);
   const monthIdx = Math.max(0, Math.min(11, parseInt(p.dateRaw.slice(4, 6), 10) - 1));
   const monthName = MONTH_NAMES[monthIdx] || 'Unknown';
+  const monthFolder = spansMultipleYears ? `${year}-${String(monthIdx + 1).padStart(2, '0')} ${monthName}` : monthName;
   const agentFolder = String(p.field1 || 'Unknown').trim() || 'Unknown';
   const dateFolder = p.dateRaw;
-  return `${monthName}/${agentFolder}/${dateFolder}/${filename}`;
+  return `${monthFolder}/${agentFolder}/${dateFolder}/${filename}`;
 }
 
 function pruneJobs() {
@@ -143,6 +146,10 @@ async function runExport(job, filenames) {
     }
     return;
   }
+
+  // Determine if the export spans multiple years (affects ZIP folder naming).
+  const years = new Set(resolved.map((r) => r.parsed && r.parsed.dateRaw ? r.parsed.dateRaw.slice(0, 4) : null).filter(Boolean));
+  spansMultipleYears = years.size > 1;
 
   const pool = await openPool(CONNECTION_POOL);
   const startTime = Date.now();

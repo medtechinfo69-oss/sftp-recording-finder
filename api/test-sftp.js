@@ -6,7 +6,7 @@ const { openConnection, listRecordings, getSkippedFileNames } = require('../src/
 
 const router = express.Router();
 
-router.get('/test-sftp', requireAuth, async (req, res) => {
+router.get('/test-sftp', async (req, res) => {
   try {
     const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
       ? config.sftp.remoteDirs

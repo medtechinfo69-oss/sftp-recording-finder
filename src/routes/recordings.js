@@ -15,6 +15,11 @@ const {
   findRecordingPath,
   searchRecordingIndex,
   searchRecordingMatches,
+  ensureIndex,
+  buildRecordingIndex,
+  onIndexProgress,
+  getIndexInfo,
+  matchPhone,
 } = require('../sftpService');
 
 const router = express.Router();
@@ -168,7 +173,7 @@ const upload = multer({
 function normalizeHeader(value) {
   return String(value || '')
     .toLowerCase()
-    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }
@@ -190,7 +195,7 @@ function findColumnIndex(headers, candidates) {
 
 function cellToString(value) {
   if (value == null) return '';
-  if (typeof value === 'number') return String(value);
+  if (typeof value === 'number') return Number.isInteger(value) ? String(value) : value.toFixed(0);
   return String(value).trim();
 }
 
@@ -224,7 +229,11 @@ router.post('/recordings/import-xlsx', requireAuth, (req, res) => {
       sheet.eachRow({ includeEmpty: true }, (row) => {
         const values = row.values.slice(1).map((value) => {
           if (value == null) return '';
-          if (typeof value === 'object' && value.text != null) return String(value.text);
+          if (typeof value === 'object') {
+            if (value.result != null) return String(value.result);            // formula cell
+            if (Array.isArray(value.richText)) return value.richText.map((r) => r.text).join('');
+            if (value.text != null) return String(value.text);
+          }
           return String(value);
         });
         rows.push(values);
@@ -299,6 +308,142 @@ router.post('/recordings/import-xlsx', requireAuth, (req, res) => {
       return res.status(502).json({ error: publicErrorMessage(err, 'Failed to import XLSX') });
     }
   });
+});
+
+
+// GET /api/index/status - state of the SFTP index (size, age, directories that failed to list).
+router.get('/index/status', requireAuth, (req, res) => {
+  res.json(getIndexInfo());
+});
+
+// POST /api/index/refresh - force a full re-scan of the SFTP server.
+router.post('/index/refresh', requireAuth, async (req, res) => {
+  try {
+    const idx = await buildRecordingIndex({ force: true });
+    res.json({ recordings: idx.recordings.length, failedDirs: idx.failedDirs });
+  } catch (err) {
+    res.status(502).json({ error: publicErrorMessage(err, 'Index refresh failed') });
+  }
+});
+
+// POST /api/recordings/import-xlsx/search-stream
+// Streams NDJSON events so the UI can show every number being scanned, the matches one by one
+// and a real percentage:
+//   {type:'index',  dirsScanned, files, recordings}          (only while the SFTP index is being built)
+//   {type:'start',  total}
+//   {type:'match',  row, items, percent, done, total, found, notFound}   (one per scanned number)
+//   {type:'done',   summary}
+router.post('/recordings/import-xlsx/search-stream', requireAuth, async (req, res) => {
+  pruneImports();
+  const importId = getImportId(req);
+  const importRec = importId && imports.get(importId);
+  if (!importRec || !Array.isArray(importRec.rows) || importRec.rows.length === 0) {
+    return res.status(400).json({ error: 'No XLSX import is loaded. Import an XLSX file first.' });
+  }
+
+  let aborted = false;
+  res.on('close', () => { aborted = true; });
+  res.status(200).set({
+    'Content-Type': 'application/x-ndjson; charset=utf-8',
+    'Cache-Control': 'no-store, no-transform',
+    'X-Accel-Buffering': 'no',
+  });
+  if (res.flushHeaders) res.flushHeaders();
+
+  const send = async (obj) => {
+    if (aborted) return;
+    if (!res.write(JSON.stringify(obj) + '\n')) {
+      await new Promise((resolve) => res.once('drain', resolve));
+    }
+  };
+
+  try {
+    const refresh = !!(req.body && req.body.refresh);
+    const stopProgress = onIndexProgress((p) => {
+      if (p.running) send({ type: 'index', dirsScanned: p.dirsScanned, files: p.files, recordings: p.recordings, failedDirs: p.failedDirs });
+    });
+    let idx;
+    try {
+      idx = await ensureIndex({ refresh });
+    } finally {
+      stopProgress();
+    }
+
+    // Unique (phone, agent) pairs, in file order.
+    const uniqueRows = new Map();
+    let duplicateRows = 0;
+    for (const imp of importRec.rows) {
+      const key = importKey(imp.agentCode, imp.phoneNorm);
+      if (uniqueRows.has(key)) { duplicateRows++; continue; }
+      uniqueRows.set(key, imp);
+    }
+    const rows = Array.from(uniqueRows.values());
+    const total = rows.length;
+    await send({ type: 'start', total, indexedRecordings: idx.recordings.length, indexBuiltAt: idx.builtAt, failedDirs: idx.failedDirs.length });
+
+    const delay = parseInt(process.env.SCAN_DELAY_MS, 10) || 0; // optional: slow the scan down for a visual effect
+    const matchedByFilename = new Map();
+    const missing = [];
+    let found = 0;
+    let agentMismatches = 0;
+
+    for (let i = 0; i < rows.length && !aborted; i++) {
+      const imp = rows[i];
+      const { items, agentMismatch } = matchPhone(idx, imp.phoneNorm, imp.agentCode);
+      const fresh = [];
+      if (items.length === 0) {
+        missing.push({ phone: imp.phoneRaw, agentCode: imp.agentCode, rowNumber: imp.rowNumber });
+      } else {
+        found++;
+        if (agentMismatch) agentMismatches++;
+        for (const rec of items) {
+          if (matchedByFilename.has(rec.filename)) continue;
+          const item = { ...rec, matchedAgentCode: imp.agentCode, agentMismatch };
+          matchedByFilename.set(rec.filename, item);
+          fresh.push(item);
+        }
+      }
+      const done = i + 1;
+      await send({
+        type: 'match',
+        row: { phone: imp.phoneRaw, agentCode: imp.agentCode, rowNumber: imp.rowNumber, found: items.length > 0 },
+        items: fresh,
+        done, total,
+        percent: Math.round((done / total) * 100),
+        found, notFound: missing.length,
+      });
+      // Yield so the event loop (and the socket) stay responsive.
+      if (delay) await new Promise((r) => setTimeout(r, delay));
+      else if (done % 10 === 0) await new Promise((r) => setImmediate(r));
+    }
+
+    const items = Array.from(matchedByFilename.values());
+    items.sort((a, b) => (a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0));
+    importRec.results = { items, foundRows: found, notFoundRows: missing.length, missing: missing.slice(0, 5000), foundAt: Date.now() };
+
+    await send({
+      type: 'done',
+      summary: {
+        total: items.length,
+        importedRows: importRec.rows.length,
+        totalRows: importRec.meta.totalRows,
+        duplicateRows,
+        uniqueRows: total,
+        foundRows: found,
+        notFoundRows: missing.length,
+        invalidRows: importRec.meta.invalidRows,
+        agentMismatches,
+        indexedRecordings: idx.recordings.length,
+        failedDirs: idx.failedDirs.slice(0, 20),
+        failedDirsCount: idx.failedDirs.length,
+      },
+    });
+  } catch (err) {
+    console.error('[import-xlsx stream] error:', err.message);
+    await send({ type: 'error', error: publicErrorMessage(err, 'Search failed. Please retry.') });
+  } finally {
+    if (!aborted) res.end();
+  }
 });
 
 // POST /api/recordings/import-xlsx/search - search an already imported XLSX file.
@@ -592,8 +737,8 @@ router.post('/download-zip', requireAuth, async (req, res) => {
     if (filenames.length === 0) {
       return res.status(400).json({ error: 'No files selected' });
     }
-    if (filenames.length > 100) {
-      return res.status(400).json({ error: 'Export lot too large. Maximum 100 files per ZIP.' });
+    if (filenames.length > 3000) {
+      return res.status(400).json({ error: 'Export lot too large. Maximum 3000 files per ZIP.' });
     }
 
     const safeNames = [];
@@ -633,7 +778,7 @@ router.post('/download-zip', requireAuth, async (req, res) => {
       'Cache-Control': 'private, no-store',
     });
 
-    archive = archiver('zip', { zlib: { level: 6 } });
+    archive = archiver('zip', { store: true }); // audio is already compressed: store = much faster
     const failed = [];
     let logged = false;
     const done = (status, details) => {
@@ -666,23 +811,32 @@ router.post('/download-zip', requireAuth, async (req, res) => {
     });
 
     const infoByName = new Map(parsedInfos.map((i) => [i.name, i]));
-    for (let i = 0; i < safeNames.length; i += 16) {
-      await Promise.all(safeNames.slice(i, i + 16).map(async (name) => {
-        const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
-        const entryPath = zipEntryPath(info);
-        try {
-          const remotePath = await findRecordingPath(conn, name);
-          if (!remotePath) throw new Error('Recording not found');
-          await conn.stat(remotePath);
-          const s = await conn.createReadStream(remotePath);
-          archive.append(s, { name: entryPath });
-        } catch (err) {
-          console.error(`[zip] failed to add ${name}:`, err.message);
-          failed.push({ name, error: err.message });
-          const errPath = entryPath.replace(/[^/]+$/, `${name}.ERROR.txt`);
-          archive.append(`Failed to include ${name}: ${err.message}\n`, { name: errPath });
-        }
-      }));
+    // One file at a time: opening dozens of SFTP read streams at once on a single
+    // connection is what produced "Internal server error" on large selections.
+    const entryDone = () => new Promise((resolve, reject) => {
+      const ok = () => { archive.off('error', ko); resolve(); };
+      const ko = (e) => { archive.off('entry', ok); reject(e); };
+      archive.once('entry', ok);
+      archive.once('error', ko);
+    });
+    for (const name of safeNames) {
+      if (res.writableEnded || res.destroyed) break;
+      const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
+      const entryPath = zipEntryPath(info);
+      try {
+        const remotePath = await findRecordingPath(conn, name);
+        if (!remotePath) throw new Error('Recording not found');
+        const s = await conn.createReadStream(remotePath);
+        const finished = entryDone();
+        archive.append(s, { name: entryPath });
+        await finished;
+      } catch (err) {
+        console.error(`[zip] failed to add ${name}:`, err.message);
+        failed.push({ name, error: err.message });
+        const finished = entryDone();
+        archive.append(`Failed to include ${name}: ${err.message}\n`, { name: entryPath.replace(/[^/]+$/, `${name}.ERROR.txt`) });
+        await finished.catch(() => {});
+      }
     }
 
     if (failed.length > 0) {

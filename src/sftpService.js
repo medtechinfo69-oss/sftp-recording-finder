@@ -353,16 +353,105 @@ async function searchRecordingMatches(phoneQuery, agentCode) {
     seenPhones.add(key);
     matched.push(recording);
   }
+
+  // If the cached index missed, the index itself may be partial (timed-out SFTP
+  // listings). Force a LIVE recursive walk across all roots right now so the
+  // number is still found. "Search more and more" — never rely on a partial cache.
+  if (matched.length === 0) {
+    try {
+      const live = await liveScanForPhone(query);
+      if (live.length > 0) return live;
+    } catch (err) {
+      console.error(`[sftp] live scan fallback failed: ${err.message}`);
+    }
+  }
+
   // Sort by timestamp ascending so the earliest recording for a phone is shown.
   matched.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
   return matched;
+}
+
+/**
+ * Live scan: walk all roots fresh (bypassing the cache) and return every
+ * recording whose phone matches the query. Used as a fallback when the
+ * cached index misses a number — guarantees a search is never answered from
+ * a partial index alone. "Force to find it in all folders, search more and
+ * more": if the cache missed, do a direct SFTP walk now.
+ */
+async function liveScanForPhone(phoneQuery, deadline = Date.now() + 240000) {
+  const query = String(phoneQuery || '').trim();
+  if (!query) return [];
+  const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
+    ? config.sftp.remoteDirs
+    : [config.sftp.remoteDir];
+
+  const results = [];
+  // Walk all roots in parallel; collect matches from each.
+  const perRoot = await Promise.all(roots.map(async (root) => {
+    try {
+      const conn = await openConnection();
+      try {
+        const recs = [];
+        await listFilesRecursively(conn, root, recs, new Set(), 0, deadline);
+        for (const rec of recs) rec.root = root;
+        return recs.filter((rec) => phoneMatches(rec.phoneNormalized, query));
+      } finally {
+        await conn.close().catch(() => {});
+      }
+    } catch (err) {
+      console.error(`[sftp] live scan root ${root} failed: ${err.message}`);
+      return [];
+    }
+  }));
+
+  for (const matches of perRoot) results.push(...matches);
+  // Dedupe by phone, keep earliest per phone.
+  const seen = new Set();
+  const out = [];
+  for (const rec of results) {
+    const key = rec.phoneNormalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(rec);
+  }
+  out.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
+  return out;
+}
+
+async function liveScanForFilename(filename, deadline = Date.now() + 240000) {
+  const safe = assertSafeFilename(filename);
+  const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
+    ? config.sftp.remoteDirs
+    : [config.sftp.remoteDir];
+
+  // Walk all roots in parallel and look for the exact filename.
+  const perRoot = await Promise.all(roots.map(async (root) => {
+    try {
+      const conn = await openConnection();
+      try {
+        const recs = [];
+        await listFilesRecursively(conn, root, recs, new Set(), 0, deadline);
+        const found = recs.find((rec) => rec.filename === safe);
+        return found ? found.remotePath : null;
+      } finally {
+        await conn.close().catch(() => {});
+      }
+    } catch (err) {
+      console.error(`[sftp] live filename scan root ${root} failed: ${err.message}`);
+      return null;
+    }
+  }));
+  return perRoot.find((p) => p) || null;
 }
 
 async function findRecordingPath(conn, filename) {
   const safe = assertSafeFilename(filename);
   await buildRecordingIndex();
   const found = recordingSearchIndex.byFilename.get(safe);
-  return found ? found.remotePath : null;
+  if (found && found.remotePath) return found.remotePath;
+  // Cache miss (e.g. partial index): resolve via a live filename scan so a
+  // recording found only by the live phone scan is still downloadable.
+  return liveScanForFilename(safe);
 }
 
 async function listRecordings() {

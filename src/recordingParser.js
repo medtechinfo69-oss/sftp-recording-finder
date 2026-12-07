@@ -38,21 +38,14 @@ function normalizePhone(input) {
   let digits = String(input).replace(/\D/g, '');
   if (!digits) return '';
 
-  // Strip international prefixes. Handle 0033 explicitly, then 00+country? 
-  // Spec calls out 0033/33; we also handle generic 00-prefixed 33.
-  if (digits.startsWith('0033')) {
-    digits = digits.slice(4);
-  } else if (digits.startsWith('33') && digits.length > 2) {
-    // Only strip 33 when it looks like a country prefix (leaves a meaningful number).
-    digits = digits.slice(2);
-  }
+  // Complete number (>= 9 digits): canonical key = LAST 9 DIGITS.
+  // "0618347195", "618347195", "+33618347195", "0033618347195" all give "618347195".
+  // (The old "strip 33" rule wrongly truncated valid numbers such as 03 31 xx xx xx
+  // = "331xxxxxxx", so they were never found.)
+  if (digits.length >= 9) return digits.slice(-9);
 
-  // Strip a single leading trunk zero.
-  if (digits.startsWith('0')) {
-    digits = digits.replace(/^0+/, '');
-  }
-
-  return digits;
+  // Partial query (< 9 digits, used for substring search): drop 00/0 prefixes only.
+  return digits.replace(/^0+/, '');
 }
 
 /**

@@ -31,7 +31,7 @@ app.use(helmet({
 }));
 
 app.use(express.json({ limit: '5mb' }));
-app.use(express.urlencoded({ extended: false }));
+app.use(express.urlencoded({ extended: false, limit: '5mb' }));
 
 // Simple in-memory rate limiter for the login endpoint (brute-force protection).
 const loginAttempts = new Map();
@@ -58,6 +58,7 @@ function rateLimitLogin(req, res, next) {
 app.use('/api/login', rateLimitLogin);
 app.use('/api', authRoutes);
 app.use('/api', recordingsRoutes);
+app.use('/api', require('../api/test-sftp'));
 
 // Static frontend
 const publicDir = path.resolve(__dirname, '..', 'public');

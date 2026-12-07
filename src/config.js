@@ -1,7 +1,11 @@
 const path = require('path');
 const dotenv = require('dotenv');
 
-dotenv.config({ path: path.resolve(process.cwd(), '.env') });
+// dotenv never overrides already-set variables, so the first file listed wins.
+dotenv.config({
+  path: ['.env.development.local', '.env.local', '.env'].map((file) => path.resolve(process.cwd(), file)),
+  quiet: true,
+});
 
 function required(name) {
   const value = process.env[name];

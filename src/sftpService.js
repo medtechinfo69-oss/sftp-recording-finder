@@ -1,14 +1,11 @@
 const fs = require('fs');
+const os = require('os');
+const { EventEmitter } = require('events');
 const path = require('path');
 const SftpClient = require('ssh2-sftp-client');
 const config = require('./config');
-const { parseRecordingFilename } = require('./recordingParser');
+const { parseRecordingFilename, normalizePhone } = require('./recordingParser');
 
-let recordingIndexCache = null;
-let recordingIndexExpiresAt = 0;
-let recordingIndexPromise = null;
-let recordingSearchIndex = null;
-const RECORDING_INDEX_TTL_MS = 60 * 60 * 1000;
 
 function assertSafeFilename(filename) {
   if (typeof filename !== 'string' || !filename) {
@@ -107,197 +104,262 @@ async function openConnection() {
   return createSftpConnection();
 }
 
-async function listWithTimeout(conn, dir, ms = 4000) {
+
+// ---------------------------------------------------------------------------
+// Recording index
+//  - walks every configured SFTP root once (work-queue, N directories in parallel)
+//  - never silently skips a directory: failures are retried, then reported
+//  - persisted on disk so a restart does not need a full re-scan
+//  - exact O(1) lookup by phone key (last 9 digits)
+// ---------------------------------------------------------------------------
+const INDEX_TTL_MS = (parseInt(process.env.INDEX_TTL_MINUTES, 10) || 60) * 60 * 1000;
+const LIST_TIMEOUT_MS = parseInt(process.env.SFTP_LIST_TIMEOUT_MS, 10) || 60000;
+const LIST_ATTEMPTS = parseInt(process.env.SFTP_LIST_ATTEMPTS, 10) || 3;
+const DIR_CONCURRENCY = parseInt(process.env.SFTP_DIR_CONCURRENCY, 10) || 8;
+const CACHE_DIR = process.env.VERCEL === '1' ? os.tmpdir() : path.resolve(process.cwd(), '.cache');
+const INDEX_FILE = path.join(CACHE_DIR, 'recording-index.json');
+
+let index = null; // { recordings, byFilename, byPhoneKey, byAgent, builtAt, failedDirs, roots }
+let buildPromise = null;
+const progressBus = new EventEmitter();
+progressBus.setMaxListeners(100);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function currentRoots() {
+  return config.sftp.remoteDirs && config.sftp.remoteDirs.length ? config.sftp.remoteDirs : [config.sftp.remoteDir];
+}
+
+function makeIndex(recordings, meta) {
+  const byFilename = new Map();
+  const byPhoneKey = new Map();
+  const byAgent = new Map();
+  for (const rec of recordings) {
+    if (byFilename.has(rec.filename)) continue;
+    byFilename.set(rec.filename, rec);
+    const agent = String(rec.field1 || '').trim();
+    if (agent) {
+      if (!byAgent.has(agent)) byAgent.set(agent, []);
+      byAgent.get(agent).push(rec);
+    }
+    if (rec.phoneNormalized) {
+      if (!byPhoneKey.has(rec.phoneNormalized)) byPhoneKey.set(rec.phoneNormalized, []);
+      byPhoneKey.get(rec.phoneNormalized).push(rec);
+    }
+  }
+  return {
+    recordings: Array.from(byFilename.values()),
+    byFilename,
+    byPhoneKey,
+    byAgent,
+    builtAt: meta.builtAt,
+    failedDirs: meta.failedDirs || [],
+    roots: meta.roots,
+  };
+}
+
+function loadIndexFromDisk() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8'));
+    if (!raw || !Array.isArray(raw.recordings)) return;
+    if (JSON.stringify(raw.roots) !== JSON.stringify(currentRoots())) return; // config changed
+    index = makeIndex(raw.recordings, raw);
+    console.log(`[sftp] index loaded from disk: ${index.recordings.length} recordings (age ${Math.round((Date.now() - index.builtAt) / 60000)} min)`);
+  } catch (_) { /* no cache yet */ }
+}
+
+async function saveIndexToDisk(idx) {
+  try {
+    await fs.promises.mkdir(CACHE_DIR, { recursive: true });
+    const tmp = `${INDEX_FILE}.tmp`;
+    await fs.promises.writeFile(tmp, JSON.stringify({
+      builtAt: idx.builtAt, roots: idx.roots, failedDirs: idx.failedDirs, recordings: idx.recordings,
+    }));
+    await fs.promises.rename(tmp, INDEX_FILE);
+  } catch (err) {
+    console.warn(`[sftp] could not persist index: ${err.message}`);
+  }
+}
+
+async function listWithTimeout(conn, dir, ms) {
   let timer;
   try {
     return await Promise.race([
       conn.list(dir),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`list timed out after ${ms}ms: ${dir}`)), ms);
-      }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`list timed out after ${ms}ms: ${dir}`)), ms); }),
     ]);
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function listDirWithRetry(conn, dir, attempts = 1) {
+async function listDirReliable(conn, dir) {
   let lastErr;
-  for (let i = 0; i < attempts; i++) {
+  for (let attempt = 1; attempt <= LIST_ATTEMPTS; attempt++) {
     try {
-      return await listWithTimeout(conn, dir);
+      return await listWithTimeout(conn, dir, LIST_TIMEOUT_MS);
     } catch (err) {
       lastErr = err;
+      await sleep(300 * attempt);
     }
   }
   throw lastErr;
 }
 
-async function listFilesRecursively(conn, dir, recordings, visited = new Set(), depth = 0) {
-  if (depth > 8) return;
-  const normalizedDir = path.posix.normalize(dir || '.');
-  if (visited.has(normalizedDir)) return;
-  visited.add(normalizedDir);
+async function walkRoot(conn, root, stats, emit) {
+  const recordings = [];
+  const visited = new Set();
+  const queue = [{ dir: path.posix.normalize(root || '.'), depth: 0 }];
+  let active = 0;
 
-  let entries;
-  try {
-    entries = await listDirWithRetry(conn, normalizedDir);
-  } catch (err) {
-    // A single unreadable/stalled directory must not break the whole index build.
-    console.warn(`[sftp] skipping unreadable directory ${normalizedDir}: ${err.message}`);
-    return;
-  }
-  let skippedFiles = 0;
-  const directories = [];
-  for (const entry of entries) {
-    if (!entry || !entry.name) continue;
-    const remotePath = path.posix.join(normalizedDir, entry.name);
-    if (entry.type === 'd') {
-      directories.push(remotePath);
-    } else if (entry.type === '-') {
-      const parsed = parseRecordingFilename(entry.name);
-      if (!parsed) {
-        skippedFiles++;
-        continue;
-      }
-      recordings.push({
-        ...parsed,
-        remotePath,
-        size: typeof entry.size === 'number' ? entry.size : null,
-        modifiedAt: entry.modifyTime ? new Date(entry.modifyTime).toISOString() : null,
-      });
+  async function processDir({ dir, depth }) {
+    let entries;
+    try {
+      entries = await listDirReliable(conn, dir);
+    } catch (err) {
+      stats.failedDirs.push({ dir, error: err.message });
+      console.warn(`[sftp] FAILED to list ${dir}: ${err.message}`);
+      return;
     }
+    stats.dirsScanned++;
+    for (const entry of entries) {
+      if (!entry || !entry.name) continue;
+      const remotePath = path.posix.join(dir, entry.name);
+      if (entry.type === 'd') {
+        queue.push({ dir: remotePath, depth: depth + 1 });
+      } else if (entry.type === '-' || entry.type === 'l') {
+        stats.files++;
+        const parsed = parseRecordingFilename(entry.name);
+        if (!parsed) { stats.unparsed++; continue; }
+        recordings.push({
+          ...parsed,
+          remotePath,
+          size: typeof entry.size === 'number' ? entry.size : null,
+          modifiedAt: entry.modifyTime ? new Date(entry.modifyTime).toISOString() : null,
+        });
+        stats.recordings++;
+      }
+    }
+    emit();
   }
 
-  for (let i = 0; i < directories.length; i += 4) {
-    await Promise.all(directories.slice(i, i + 4).map((directory) =>
-      listFilesRecursively(conn, directory, recordings, visited, depth + 1).then((n) => { skippedFiles += n; })
-    ));
-  }
-  return skippedFiles;
+  await new Promise((resolve) => {
+    const pump = () => {
+      while (active < DIR_CONCURRENCY && queue.length) {
+        const job = queue.shift();
+        if (visited.has(job.dir) || job.depth > 12) continue;
+        visited.add(job.dir);
+        active++;
+        processDir(job).finally(() => { active--; pump(); });
+      }
+      if (active === 0 && queue.length === 0) resolve();
+    };
+    pump();
+  });
+  return recordings;
 }
 
-async function buildRecordingIndex() {
-  if (recordingIndexCache && Date.now() < recordingIndexExpiresAt) return recordingIndexCache;
-  if (recordingIndexPromise) return recordingIndexPromise;
+function buildRecordingIndex({ force = false } = {}) {
+  if (!force && index && Date.now() - index.builtAt < INDEX_TTL_MS) return Promise.resolve(index);
+  if (buildPromise) return buildPromise;
 
-  recordingIndexPromise = (async () => {
-    const roots = config.sftp.remoteDirs && config.sftp.remoteDirs.length
-      ? config.sftp.remoteDirs
-      : [config.sftp.remoteDir];
+  buildPromise = (async () => {
+    const roots = currentRoots();
+    const stats = { dirsScanned: 0, files: 0, recordings: 0, unparsed: 0, failedDirs: [] };
+    let lastEmit = 0;
+    const emit = (isFinal = false) => {
+      const now = Date.now();
+      if (!isFinal && now - lastEmit < 250) return;
+      lastEmit = now;
+      progressBus.emit('progress', {
+        running: !isFinal, dirsScanned: stats.dirsScanned, files: stats.files,
+        recordings: stats.recordings, failedDirs: stats.failedDirs.length,
+      });
+    };
+    emit(false);
 
-    // Open one SFTP connection per root and walk all roots in parallel.
-    // Each connection keeps its own 4-way in-root parallelism, which the SFTP
-    // client's single channel can handle safely. This is ~Nx faster than walking
-    // all roots sequentially on one connection.
     const perRoot = await Promise.all(roots.map(async (root) => {
       const conn = await openConnection();
       try {
-        const recordings = [];
-        const skipped = await listFilesRecursively(conn, root, recordings);
-        return { recordings, skipped };
+        return await walkRoot(conn, root, stats, () => emit(false));
       } finally {
         await conn.close().catch(() => {});
       }
     }));
-    const recordings = perRoot.flatMap((r) => r.recordings);
-    let totalSkipped = 0;
-    for (const r of perRoot) totalSkipped += r.skipped;
-    console.log(`[sftp] index build: ${recordings.length} recordings indexed, ${totalSkipped} files skipped (unparseable)`);
 
-      const unique = new Map();
-      const byFilename = new Map();
-      const byPhoneGram = new Map();
-      const byAgent = new Map();
+    const next = makeIndex(perRoot.flat(), { builtAt: Date.now(), failedDirs: stats.failedDirs, roots });
+    index = next;
+    emit(true);
+    console.log(`[sftp] index built: ${next.recordings.length} recordings, ${stats.dirsScanned} dirs, ${stats.failedDirs.length} failed dirs, ${stats.unparsed} unparsed files`);
+    saveIndexToDisk(next);
+    return next;
+  })().finally(() => { buildPromise = null; });
 
-      for (const recording of recordings) {
-        if (unique.has(recording.filename)) continue;
-        unique.set(recording.filename, recording);
-        byFilename.set(recording.filename, recording);
+  return buildPromise;
+}
 
-        const agent = String(recording.field1 || '').trim();
-        if (agent) {
-          if (!byAgent.has(agent)) byAgent.set(agent, []);
-          byAgent.get(agent).push(recording);
-        }
-
-        const phone = recording.phoneNormalized || '';
-        if (phone) {
-          const grams = new Set();
-          const gramSize = phone.length >= 3 ? 3 : phone.length;
-          for (let i = 0; i <= phone.length - gramSize; i++) grams.add(phone.slice(i, i + gramSize));
-          for (const gram of grams) {
-            if (!byPhoneGram.has(gram)) byPhoneGram.set(gram, []);
-            byPhoneGram.get(gram).push(recording);
-          }
-        }
-      }
-
-      recordingIndexCache = Array.from(unique.values());
-      recordingSearchIndex = { byFilename, byPhoneGram, byAgent };
-      recordingIndexExpiresAt = Date.now() + RECORDING_INDEX_TTL_MS;
-      return recordingIndexCache;
-    })();
-
-  try {
-    return await recordingIndexPromise;
-  } finally {
-    recordingIndexPromise = null;
+// Use the existing index immediately (even if stale, refreshing it in the background);
+// only block when there is no index at all.
+function ensureIndex({ refresh = false } = {}) {
+  if (refresh) return buildRecordingIndex({ force: true });
+  if (index) {
+    if (Date.now() - index.builtAt >= INDEX_TTL_MS && !buildPromise) buildRecordingIndex().catch(() => {});
+    return Promise.resolve(index);
   }
+  return buildRecordingIndex();
+}
+
+function onIndexProgress(fn) {
+  progressBus.on('progress', fn);
+  return () => progressBus.off('progress', fn);
+}
+
+function getIndexInfo() {
+  return index
+    ? { ready: true, recordings: index.recordings.length, builtAt: index.builtAt, failedDirs: index.failedDirs, building: !!buildPromise }
+    : { ready: false, building: !!buildPromise };
+}
+
+/** Exact lookup by phone (any format). Prefers recordings of the given agent code; falls back to every recording of that phone. */
+function matchPhone(idx, phoneInput, agentCode) {
+  const key = normalizePhone(phoneInput);
+  const all = key ? (idx.byPhoneKey.get(key) || []) : [];
+  const agent = String(agentCode || '').trim();
+  if (!all.length || !agent) return { items: all, agentMismatch: false };
+  const preferred = all.filter((r) => String(r.field1).trim() === agent);
+  return preferred.length ? { items: preferred, agentMismatch: false } : { items: all, agentMismatch: true };
 }
 
 async function searchRecordingIndex(phoneQuery = '', dateFrom = '', dateTo = '') {
-  await buildRecordingIndex();
-  const query = String(phoneQuery || '').trim();
+  const idx = await ensureIndex();
+  const query = normalizePhone(phoneQuery);
   let candidates;
-
-  if (!query) {
-    candidates = recordingIndexCache;
-  } else {
-    const gramSize = query.length >= 3 ? 3 : query.length;
-    const gram = query.slice(0, gramSize);
-    candidates = recordingSearchIndex.byPhoneGram.get(gram) || [];
-  }
+  if (!query) candidates = idx.recordings;
+  else if (query.length >= 9) candidates = idx.byPhoneKey.get(query) || [];
+  else candidates = idx.recordings.filter((r) => r.phoneNormalized.includes(query));
 
   const from = dateFrom ? dateFrom.replace(/-/g, '') : '';
   const to = dateTo ? dateTo.replace(/-/g, '') : '';
-  return candidates.filter((recording) => {
-    if (query && !recording.phoneNormalized.includes(query)) return false;
-    if (from && recording.dateRaw < from) return false;
-    if (to && recording.dateRaw > to) return false;
-    return true;
-  });
+  return candidates.filter((r) => (!from || r.dateRaw >= from) && (!to || r.dateRaw <= to));
 }
 
 async function searchRecordingMatches(phoneQuery, agentCode) {
-  await buildRecordingIndex();
-  const agent = String(agentCode || '').trim();
-  const query = String(phoneQuery || '').trim();
-  if (!query) {
-    return agent ? (recordingSearchIndex.byAgent.get(agent) || []) : recordingIndexCache;
-  }
-
-  // First try matching phone + agent code together.
-  const agentCandidates = agent ? (recordingSearchIndex.byAgent.get(agent) || []) : [];
-  const agentMatches = agentCandidates.filter((recording) => recording.phoneNormalized.includes(query));
-  if (agentMatches.length > 0) return agentMatches;
-
-  // Fallback: the agent code in the XLSX may not match the agent code embedded
-  // in the filename. Force a phone-only search across ALL recordings (all roots)
-  // so a number is never missed just because the agent code differs.
-  return recordingIndexCache.filter((recording) => recording.phoneNormalized.includes(query));
+  const idx = await ensureIndex();
+  return matchPhone(idx, phoneQuery, agentCode).items;
 }
 
 async function findRecordingPath(conn, filename) {
   const safe = assertSafeFilename(filename);
-  await buildRecordingIndex();
-  const found = recordingSearchIndex.byFilename.get(safe);
+  const idx = await ensureIndex();
+  const found = idx.byFilename.get(safe);
   return found ? found.remotePath : null;
 }
 
 async function listRecordings() {
-  return buildRecordingIndex();
+  return (await ensureIndex()).recordings;
 }
+
+loadIndexFromDisk();
 
 async function getRecording(filename) {
   const safe = assertSafeFilename(filename);
@@ -346,6 +408,11 @@ async function openFileStream(filename, opts = {}) {
 }
 
 module.exports = {
+  ensureIndex,
+  buildRecordingIndex,
+  onIndexProgress,
+  getIndexInfo,
+  matchPhone,
   assertSafeFilename,
   remotePathFor,
   listRecordings,

@@ -666,23 +666,45 @@ router.post('/download-zip', requireAuth, async (req, res) => {
     });
 
     const infoByName = new Map(parsedInfos.map((i) => [i.name, i]));
-    for (let i = 0; i < safeNames.length; i += 16) {
-      await Promise.all(safeNames.slice(i, i + 16).map(async (name) => {
-        const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
-        const entryPath = zipEntryPath(info);
+
+    // Append each file and AWAIT the stream completion before finalizing.
+    // archiver.append(stream) returns immediately; without waiting for the
+    // stream's 'end'/'close'/'error', archive.finalize() runs while reads are
+    // still in flight, producing a truncated/corrupt ZIP. We resolve a promise
+    // once each appended stream has fully flowed (or errored).
+    const appendOne = (name) => new Promise((resolve) => {
+      const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
+      const entryPath = zipEntryPath(info);
+      (async () => {
         try {
           const remotePath = await findRecordingPath(conn, name);
           if (!remotePath) throw new Error('Recording not found');
           await conn.stat(remotePath);
           const s = await conn.createReadStream(remotePath);
+          const streamDone = new Promise((res) => {
+            let settled = false;
+            const finish = () => { if (!settled) { settled = true; res(); } };
+            s.on('end', finish);
+            s.on('close', finish);
+            s.on('error', (e) => {
+              console.error(`[zip] stream error for ${name}:`, e.message);
+              finish();
+            });
+          });
           archive.append(s, { name: entryPath });
+          await streamDone;
         } catch (err) {
           console.error(`[zip] failed to add ${name}:`, err.message);
           failed.push({ name, error: err.message });
           const errPath = entryPath.replace(/[^/]+$/, `${name}.ERROR.txt`);
           archive.append(`Failed to include ${name}: ${err.message}\n`, { name: errPath });
         }
-      }));
+        resolve();
+      })();
+    });
+
+    for (let i = 0; i < safeNames.length; i += 16) {
+      await Promise.all(safeNames.slice(i, i + 16).map(appendOne));
     }
 
     if (failed.length > 0) {

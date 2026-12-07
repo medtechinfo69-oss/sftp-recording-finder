@@ -31,7 +31,7 @@ app.use(helmet({
 }));
 
 app.use(express.json({ limit: '5mb' }));
-app.use(express.urlencoded({ extended: false }));
+app.use(express.urlencoded({ extended: false, limit: '5mb' }));
 
 // Simple in-memory rate limiter for the login endpoint (brute-force protection).
 const loginAttempts = new Map();

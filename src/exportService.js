@@ -122,21 +122,25 @@ async function runExport(job, filenames) {
 
   const archive = archiver('zip', { zlib: { level: 6 } });
   const output = fs.createWriteStream(zipPath);
-
-  await new Promise((resolve, reject) => {
-    output.on('finish', resolve);
+  // Track output-stream errors so finalize() rejects if the file write fails.
+  const outputError = new Promise((_, reject) => {
     output.on('error', reject);
     archive.on('error', reject);
     archive.on('warning', (err) => {
       console.warn('[export] archive warning:', err.message);
     });
-    archive.pipe(output);
   });
+  archive.pipe(output);
 
   if (resolved.length === 0) {
     archive.append(JSON.stringify({ error: 'No files could be resolved' }, null, 2), { name: 'export-error.json' });
-    await archive.finalize();
-    finishJob(job, zipPath);
+    try {
+      await archive.finalize();
+      await outputError.catch(() => {});
+      finishJob(job, zipPath);
+    } catch (err) {
+      throw err;
+    }
     return;
   }
 
@@ -197,7 +201,7 @@ async function runExport(job, filenames) {
       archive.append(JSON.stringify({ failed: job.failedFiles }, null, 2), { name: 'download-errors.json' });
     }
 
-    await archive.finalize();
+    await Promise.race([archive.finalize(), outputError]);
     finishJob(job, zipPath);
   } finally {
     await closePool(pool);

@@ -37,7 +37,15 @@ function formatConnectionError(err) {
 
 function loadPrivateKey() {
   if (config.sftp.privateKeyContent) {
-    return config.sftp.privateKeyContent;
+    // Keys pasted into env vars are often single-line with literal "\n" escapes, or still wrapped in
+    // shell quoting such as $'...' or "...".
+    const key = config.sftp.privateKeyContent
+      .trim()
+      .replace(/^\$?(['"])([\s\S]*)\1$/, '$2')
+      .replace(/\\r\\n|\\n/g, '\n')
+      .replace(/\r\n/g, '\n')
+      .trim();
+    return `${key}\n`;
   }
   if (config.sftp.privateKeyPath) {
     return fs.readFileSync(path.resolve(process.cwd(), config.sftp.privateKeyPath));

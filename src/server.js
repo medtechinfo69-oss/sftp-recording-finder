@@ -58,7 +58,6 @@ function rateLimitLogin(req, res, next) {
 app.use('/api/login', rateLimitLogin);
 app.use('/api', authRoutes);
 app.use('/api', recordingsRoutes);
-app.use('/api', require('../api/test-sftp'));
 
 // Static frontend
 const publicDir = path.resolve(__dirname, '..', 'public');

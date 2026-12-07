@@ -1,7 +1,10 @@
 const config = require('./config');
+const { getSessionUser } = require('./session');
 
 function requireAuth(req, res, next) {
-  if (req.session && req.session.user === config.adminUser) {
+  const user = getSessionUser(req);
+  if (user) {
+    req.sessionUser = user;
     return next();
   }
   return res.status(401).json({ error: 'Authentication required' });

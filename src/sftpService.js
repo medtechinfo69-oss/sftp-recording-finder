@@ -33,11 +33,25 @@ function remotePathFor(filename) {
 
 function formatConnectionError(err) {
   const msg = err && err.message ? err.message : String(err);
+<<<<<<< HEAD
   const proto = config.sftp.protocol.toUpperCase();
   const hint = ' Check SFTP_HOST/SFTP_PORT (SFTP uses SSH on port 22), credentials, private key, and network/firewall access.';
   const e = new Error(`${proto} connection failed: ${msg}.${hint}`);
+=======
+  const e = new Error(`SFTP connection failed: ${msg}. Check SFTP_HOST/SFTP_PORT (SSH, usually port 22), credentials, and network/firewall access.`);
+>>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
   e.cause = err;
   return e;
+}
+
+function loadPrivateKey() {
+  if (config.sftp.privateKeyContent) {
+    return config.sftp.privateKeyContent;
+  }
+  if (config.sftp.privateKeyPath) {
+    return fs.readFileSync(path.resolve(process.cwd(), config.sftp.privateKeyPath));
+  }
+  return null;
 }
 
 async function createSftpConnection() {
@@ -48,11 +62,13 @@ async function createSftpConnection() {
     username: config.sftp.username,
     readyTimeout: 20000,
     retries: 1,
+    keepaliveInterval: 10000,
+    keepaliveCountMax: 3,
   };
 
-  if (config.sftp.privateKeyPath) {
-    const keyPath = path.resolve(process.cwd(), config.sftp.privateKeyPath);
-    options.privateKey = fs.readFileSync(keyPath);
+  const privateKey = loadPrivateKey();
+  if (privateKey) {
+    options.privateKey = privateKey;
     if (config.sftp.passphrase) options.passphrase = config.sftp.passphrase;
   } else {
     options.password = config.sftp.password;
@@ -72,7 +88,11 @@ async function createSftpConnection() {
     },
     async stat(remotePath) {
       const s = await client.stat(remotePath);
-      return { size: typeof s.size === 'number' ? s.size : null, modifiedAt: s.modifyTime ? new Date(s.modifyTime).toISOString() : null, isFile: s.isFile };
+      return {
+        size: typeof s.size === 'number' ? s.size : null,
+        modifiedAt: s.modifyTime ? new Date(s.modifyTime).toISOString() : null,
+        isFile: s.isFile,
+      };
     },
     async createReadStream(remotePath, opts = {}) {
       const streamOpts = {};
@@ -118,8 +138,8 @@ async function listFilesRecursively(conn, dir, recordings, visited = new Set(), 
     }
   }
 
-  for (let i = 0; i < directories.length; i += 2) {
-    await Promise.all(directories.slice(i, i + 2).map((directory) =>
+  for (let i = 0; i < directories.length; i += 4) {
+    await Promise.all(directories.slice(i, i + 4).map((directory) =>
       listFilesRecursively(conn, directory, recordings, visited, depth + 1)
     ));
   }
@@ -242,7 +262,7 @@ async function getRecording(filename) {
       modifiedAt: stat.modifiedAt || null,
     };
   } catch (err) {
-    if (err && (err.code === 'ENOENT' || err.code === 550 || /No such file|not found/i.test(err.message || ''))) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOENT' || /No such file|not found/i.test(err.message || ''))) {
       return null;
     }
     throw err;

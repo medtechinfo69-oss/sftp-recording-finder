@@ -700,6 +700,7 @@
         const percent = Math.round(((batchStart + batch.length) / files.length) * 100);
         showStatus(t('preparingZip'), percent);
 
+<<<<<<< HEAD
         const form = document.createElement('form');
         form.method = 'POST';
         form.action = '/api/download-zip-file';
@@ -716,6 +717,33 @@
         form.remove();
 
         await new Promise((resolve) => setTimeout(resolve, 2500));
+=======
+        const res = await fetch('/api/download-zip', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filenames: batch }),
+        });
+
+        if (!res.ok) {
+          let msg = t('zipError');
+          try {
+            const data = await res.json();
+            if (data && data.error) msg = data.error;
+          } catch (_) {}
+          throw new Error(msg);
+        }
+
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `recordings-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+>>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
       }
     } catch (err) {
       console.error(err);

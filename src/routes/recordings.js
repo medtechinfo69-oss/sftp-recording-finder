@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const archiver = require('archiver');
 const multer = require('multer');
@@ -82,7 +83,57 @@ function publicErrorMessage(err, fallback) {
   return fallback;
 }
 
+<<<<<<< HEAD
 // GET /api/recordings - search/list recordings. Only reads the SFTP directory, never downloads files.
+=======
+// --- Import store (in-memory, TTL) ---------------------------------------------
+// A lightweight store for imported XLSX rows + their match results. The browser
+// only holds an opaque id in an httpOnly cookie; all data stays on the server.
+const IMPORT_TTL_MS = 60 * 60 * 1000;
+const imports = new Map();
+const MAX_IMPORTS = 50;
+
+function pruneImports() {
+  const now = Date.now();
+  for (const [id, rec] of imports) {
+    if (now - rec.createdAt > IMPORT_TTL_MS) imports.delete(id);
+  }
+  while (imports.size > MAX_IMPORTS) {
+    const oldest = imports.keys().next().value;
+    imports.delete(oldest);
+  }
+}
+
+function getImportId(req) {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === 'srf_import') return part.slice(eq + 1).trim();
+  }
+  return null;
+}
+
+function importKey(agentCode, phoneNorm) {
+  return `${agentCode}|${phoneNorm}`;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+// GET /api/recordings - search/list recordings. Only lists directory via SFTP, never downloads files.
+>>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
 router.get('/recordings', requireAuth, async (req, res) => {
   try {
     const phoneQuery = normalizePhoneQuery(req.query.phone || '');
@@ -121,7 +172,7 @@ const upload = multer({
 function normalizeHeader(value) {
   return String(value || '')
     .toLowerCase()
-    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }
@@ -212,25 +263,40 @@ router.post('/recordings/import-xlsx', requireAuth, (req, res) => {
       const seenKeys = new Set();
       let duplicateRows = 0;
       for (const imp of importRows) {
-        const key = `${imp.agentCode}\u0000${imp.phoneNorm}`;
+        const key = importKey(imp.agentCode, imp.phoneNorm);
         if (seenKeys.has(key)) duplicateRows++;
         else seenKeys.add(key);
       }
 
-      req.session.importRows = importRows;
-      req.session.importMeta = {
-        totalRows: rows.length - 1,
-        importedRows: importRows.length,
-        duplicateRows,
-        uniqueRows: seenKeys.size,
-        invalidRows: Math.max(0, rows.length - 1 - importRows.length),
-      };
+      pruneImports();
+      const importId = crypto.randomUUID();
+      imports.set(importId, {
+        rows: importRows,
+        meta: {
+          totalRows: rows.length - 1,
+          importedRows: importRows.length,
+          duplicateRows,
+          uniqueRows: seenKeys.size,
+          invalidRows: Math.max(0, rows.length - 1 - importRows.length),
+        },
+        results: null,
+        createdAt: Date.now(),
+      });
+
+      res.cookie('srf_import', importId, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: config.isProduction,
+        maxAge: IMPORT_TTL_MS,
+        path: '/',
+      });
 
       return res.json({
         items: [],
         total: 0,
         imported: true,
-        ...req.session.importMeta,
+        importId,
+        ...imports.get(importId).meta,
       });
     } catch (err) {
       console.error('[import-xlsx] error:', err.message);
@@ -242,49 +308,76 @@ router.post('/recordings/import-xlsx', requireAuth, (req, res) => {
 // POST /api/recordings/import-xlsx/search - search an already imported XLSX file.
 router.post('/recordings/import-xlsx/search', requireAuth, async (req, res) => {
   try {
-    const importRows = Array.isArray(req.session.importRows) ? req.session.importRows : [];
-    if (importRows.length === 0) {
+    pruneImports();
+    const importId = getImportId(req);
+    const importRec = importId && imports.get(importId);
+    if (!importRec || !Array.isArray(importRec.rows) || importRec.rows.length === 0) {
       return res.status(400).json({ error: 'No XLSX import is loaded. Import an XLSX file first.' });
     }
 
-    const matchedByFilename = new Map();
-    const foundKeys = new Set();
-    const missing = [];
+    if (importRec.results) {
+      return res.json({
+        items: importRec.results.items,
+        total: importRec.results.items.length,
+        importedRows: importRec.rows.length,
+        totalRows: importRec.meta.totalRows,
+        duplicateRows: importRec.meta.duplicateRows,
+        uniqueRows: importRec.meta.uniqueRows,
+        foundRows: importRec.results.foundRows,
+        notFoundRows: importRec.results.notFoundRows,
+        invalidRows: importRec.meta.invalidRows,
+        missing: importRec.results.missing,
+      });
+    }
+
+    // Deduplicate first (sequential, exact counts), then resolve matches in parallel
+    // instead of one SFTP-backed lookup at a time.
+    const uniqueRows = new Map();
     let duplicateRows = 0;
-    const seenKeys = new Set();
+    for (const imp of importRec.rows) {
+      const key = importKey(imp.agentCode, imp.phoneNorm);
+      if (uniqueRows.has(key)) { duplicateRows += 1; continue; }
+      uniqueRows.set(key, imp);
+    }
 
-    for (const imp of importRows) {
-      const key = `${imp.agentCode}\u0000${imp.phoneNorm}`;
-      if (seenKeys.has(key)) duplicateRows++;
-      else seenKeys.add(key);
+    const missing = [];
+    const matchedByFilename = new Map();
 
+    await mapWithConcurrency(Array.from(uniqueRows.values()), 8, async (imp) => {
       const candidates = await searchRecordingMatches(imp.phoneNorm, imp.agentCode);
       if (candidates.length === 0) {
         if (missing.length < 500) missing.push({ phone: imp.phoneRaw, agentCode: imp.agentCode, rowNumber: imp.rowNumber });
-      } else {
-        foundKeys.add(key);
-        for (const rec of candidates) {
-          if (!matchedByFilename.has(rec.filename)) {
-            matchedByFilename.set(rec.filename, { ...rec, matchedAgentCode: imp.agentCode });
-          }
+        return;
+      }
+      for (const rec of candidates) {
+        if (!matchedByFilename.has(rec.filename)) {
+          matchedByFilename.set(rec.filename, { ...rec, matchedAgentCode: imp.agentCode });
         }
       }
-    }
+    });
 
     const items = Array.from(matchedByFilename.values());
     items.sort((a, b) => (a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0));
-    const baseMeta = req.session.importMeta || {};
+    const foundKeys = uniqueRows.size - missing.length;
+
+    importRec.results = {
+      items,
+      foundRows: foundKeys,
+      notFoundRows: missing.length,
+      missing,
+      foundAt: Date.now(),
+    };
 
     return res.json({
       items,
       total: items.length,
-      importedRows: importRows.length,
-      totalRows: baseMeta.totalRows || importRows.length,
+      importedRows: importRec.rows.length,
+      totalRows: importRec.meta.totalRows,
       duplicateRows,
-      uniqueRows: seenKeys.size,
-      foundRows: foundKeys.size,
-      notFoundRows: seenKeys.size - foundKeys.size,
-      invalidRows: baseMeta.invalidRows || 0,
+      uniqueRows: uniqueRows.size,
+      foundRows: foundKeys,
+      notFoundRows: missing.length,
+      invalidRows: importRec.meta.invalidRows,
       missing: missing.slice(0, 500),
     });
   } catch (err) {
@@ -294,25 +387,36 @@ router.post('/recordings/import-xlsx/search', requireAuth, async (req, res) => {
 });
 
 // GET /api/recordings/import-xlsx/not-found.xlsx - export all numbers not found after an import.
-router.get('/recordings/import-xlsx/not-found.xlsx', requireAuth, (req, res) => {
-  const importRows = Array.isArray(req.session.importRows) ? req.session.importRows : [];
-  if (importRows.length === 0) {
+router.get('/recordings/import-xlsx/not-found.xlsx', requireAuth, async (req, res) => {
+  pruneImports();
+  const importId = getImportId(req);
+  const importRec = importId && imports.get(importId);
+  if (!importRec || !Array.isArray(importRec.rows) || importRec.rows.length === 0) {
     return res.status(400).json({ error: 'No XLSX import is loaded. Import an XLSX file first.' });
   }
 
-  (async () => {
-    const seen = new Map();
-    for (const imp of importRows) {
-      const key = `${imp.agentCode}\u0000${imp.phoneNorm}`;
-      if (!seen.has(key)) seen.set(key, imp);
-    }
-
-    const missing = [];
-    for (const imp of seen.values()) {
-      const candidates = await searchRecordingMatches(imp.phoneNorm, imp.agentCode);
-      if (candidates.length === 0) {
-        missing.push({ 'Phone Number': imp.phoneRaw, 'Agent Code': imp.agentCode, 'Excel Row': imp.rowNumber });
+  try {
+    // Use the stored search results when available - no SFTP round-trips, instant export.
+    let missing = importRec.results
+      ? importRec.results.missing.map((m) => ({
+          'Phone Number': m.phone,
+          'Agent Code': m.agentCode,
+          'Excel Row': m.rowNumber,
+        }))
+      : null;
+    if (missing === null) {
+      missing = [];
+      const seen = new Map();
+      for (const imp of importRec.rows) {
+        const key = importKey(imp.agentCode, imp.phoneNorm);
+        if (!seen.has(key)) seen.set(key, imp);
       }
+      await mapWithConcurrency(Array.from(seen.values()), 8, async (imp) => {
+        const candidates = await searchRecordingMatches(imp.phoneNorm, imp.agentCode);
+        if (candidates.length === 0) {
+          missing.push({ 'Phone Number': imp.phoneRaw, 'Agent Code': imp.agentCode, 'Excel Row': imp.rowNumber });
+        }
+      });
     }
 
     const workbook = new ExcelJS.Workbook();
@@ -333,10 +437,10 @@ router.get('/recordings/import-xlsx/not-found.xlsx', requireAuth, (req, res) => 
       'Cache-Control': 'private, no-store',
     });
     res.send(Buffer.from(buffer));
-  })().catch((err) => {
+  } catch (err) {
     console.error('[export not-found] error:', err.message);
     res.status(502).json({ error: 'Unable to export the not-found numbers. Please retry.' });
-  });
+  }
 });
 
 // GET /api/recordings/:filename/stream - audio preview streamed from remote storage (supports Range).
@@ -418,7 +522,7 @@ router.get('/recordings/:filename/stream', requireAuth, async (req, res) => {
 // GET /api/download/:filename - single file download
 router.get('/download/:filename', requireAuth, async (req, res) => {
   let handle;
-  const user = req.session.user;
+  const user = req.sessionUser;
   const ip = req.ip;
   let filename;
   try {
@@ -468,9 +572,15 @@ router.get('/download/:filename', requireAuth, async (req, res) => {
   }
 });
 
+<<<<<<< HEAD
 // POST /api/download-zip-file - create a temporary ZIP and stream it as a normal file download.
 router.post('/download-zip-file', requireAuth, async (req, res) => {
   const user = req.session.user;
+=======
+// POST /api/download-zip - multiple files as a single ZIP, streamed.
+router.post('/download-zip', requireAuth, async (req, res) => {
+  const user = req.sessionUser;
+>>>>>>> c12dfc1595719f9f098cf8b5b3c5848dad26879f
   const ip = req.ip;
   let conn;
   let archive;
@@ -569,22 +679,22 @@ router.post('/download-zip-file', requireAuth, async (req, res) => {
     });
 
     const infoByName = new Map(parsedInfos.map((i) => [i.name, i]));
-    for (let i = 0; i < safeNames.length; i += 12) {
-      await Promise.all(safeNames.slice(i, i + 12).map(async (name) => {
-      const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
-      const entryPath = zipEntryPath(info);
-      try {
-        const remotePath = await findRecordingPath(conn, name);
-        if (!remotePath) throw new Error('Recording not found');
-        await conn.stat(remotePath);
-        const s = await conn.createReadStream(remotePath);
-        archive.append(s, { name: entryPath });
-      } catch (err) {
-        console.error(`[zip] failed to add ${name}:`, err.message);
-        failed.push({ name, error: err.message });
-        const errPath = entryPath.replace(/[^/]+$/, `${name}.ERROR.txt`);
-        archive.append(`Failed to include ${name}: ${err.message}\n`, { name: errPath });
-      }
+    for (let i = 0; i < safeNames.length; i += 16) {
+      await Promise.all(safeNames.slice(i, i + 16).map(async (name) => {
+        const info = infoByName.get(name) || { name, parsed: parseRecordingFilename(name) };
+        const entryPath = zipEntryPath(info);
+        try {
+          const remotePath = await findRecordingPath(conn, name);
+          if (!remotePath) throw new Error('Recording not found');
+          await conn.stat(remotePath);
+          const s = await conn.createReadStream(remotePath);
+          archive.append(s, { name: entryPath });
+        } catch (err) {
+          console.error(`[zip] failed to add ${name}:`, err.message);
+          failed.push({ name, error: err.message });
+          const errPath = entryPath.replace(/[^/]+$/, `${name}.ERROR.txt`);
+          archive.append(`Failed to include ${name}: ${err.message}\n`, { name: errPath });
+        }
       }));
     }
 

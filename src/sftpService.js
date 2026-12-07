@@ -108,7 +108,7 @@ async function openConnection() {
   return createSftpConnection();
 }
 
-async function listWithTimeout(conn, dir, ms = 15000) {
+async function listWithTimeout(conn, dir, ms = 8000) {
   let timer;
   try {
     return await Promise.race([
@@ -122,7 +122,7 @@ async function listWithTimeout(conn, dir, ms = 15000) {
   }
 }
 
-async function listDirWithRetry(conn, dir, attempts = 3) {
+async function listDirWithRetry(conn, dir, attempts = 2) {
   let lastErr;
   for (let i = 0; i < attempts; i++) {
     try {
@@ -130,7 +130,7 @@ async function listDirWithRetry(conn, dir, attempts = 3) {
     } catch (err) {
       lastErr = err;
       // Brief pause before retry.
-      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 300));
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 200));
     }
   }
   throw lastErr;
@@ -196,16 +196,23 @@ async function buildRecordingIndex() {
     // Each connection keeps its own 4-way in-root parallelism, which the SFTP
     // client's single channel can handle safely. This is ~Nx faster than walking
     // all roots sequentially on one connection.
+    // If one root fails, the others still contribute — a single bad root must
+    // not break the entire index build.
     const perRoot = await Promise.all(roots.map(async (root) => {
-      const conn = await openConnection();
       try {
-        const recordings = [];
-        const skipped = await listFilesRecursively(conn, root, recordings);
-        // Tag each recording with its root folder so diagnostics can verify coverage.
-        for (const rec of recordings) rec.root = root;
-        return { root, recordings, skipped };
-      } finally {
-        await conn.close().catch(() => {});
+        const conn = await openConnection();
+        try {
+          const recordings = [];
+          const skipped = await listFilesRecursively(conn, root, recordings);
+          // Tag each recording with its root folder so diagnostics can verify coverage.
+          for (const rec of recordings) rec.root = root;
+          return { root, recordings, skipped, error: null };
+        } finally {
+          await conn.close().catch(() => {});
+        }
+      } catch (err) {
+        console.error(`[sftp] root ${root} build failed: ${err.message}`);
+        return { root, recordings: [], skipped: 0, error: err.message };
       }
     }));
     const recordings = perRoot.flatMap((r) => r.recordings);
